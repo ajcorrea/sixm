@@ -1,4 +1,5 @@
-# Builds the mod (sixm.dll) on Windows. A published release gets it signed for
+# Builds the mod (sixm.dll) on Windows. A published release, or a pushed tag
+# `p*-radhan.*` (which makes the release, as the latest), gets it signed for
 # the mod's self-update: sixm.dll, update.json, update.sig and a .sha256.
 # The signing key is the SIXM_RELEASE_KEY secret (its PKCS#8 bytes, base64);
 # its public half is KEY in mods/sixm/src/update.rs.
@@ -7,6 +8,7 @@ name: windows mod
 on:
   push:
     branches: [main, master, linux-server]
+    tags: ['p*-radhan.*']
   pull_request:
   release:
     types: [published]
@@ -18,6 +20,9 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
+    env:
+      PUBLISH: ${{ github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
+      TAG: ${{ github.event.release.tag_name || github.ref_name }}
     defaults:
       run:
         shell: bash
@@ -35,7 +40,7 @@ jobs:
           test -n "$n"
           echo "build=$n" >> "$GITHUB_OUTPUT"
       - name: Sign
-        if: github.event_name == 'release'
+        if: env.PUBLISH == 'true'
         env:
           SIXM_RELEASE_KEY: ${{ secrets.SIXM_RELEASE_KEY }}
         run: |
@@ -60,7 +65,15 @@ jobs:
         with:
           name: sixm-dll-build-${{ steps.build.outputs.build }}
           path: dist/*
-      - if: github.event_name == 'release'
-        run: gh release upload "${{ github.event.release.tag_name }}" dist/sixm.dll dist/update.json dist/update.sig dist/sixm.dll.sha256 --clobber
+      - name: Release
+        if: env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          files="dist/sixm.dll dist/update.json dist/update.sig dist/sixm.dll.sha256"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --latest \
+              --title "$TAG (sixm build ${{ steps.build.outputs.build }})" \
+              --notes "sixm build ${{ steps.build.outputs.build }}, protocol 11. sixm.dll signed for the self-update (update.json, update.sig)."
+          fi
+          gh release upload "$TAG" $files --clobber
