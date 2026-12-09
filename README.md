@@ -44,6 +44,12 @@ this off. The loader, the free roam mod and the server don't update themselves.
 brings it back (controller: d-pad, A, X, B, and RB + d-pad up). A file
 `no-browser.txt` in `%LOCALAPPDATA%\larp\mods-data\sixm` stops it opening by itself.
 
+**larp's control file** (`%LOCALAPPDATA%\larp\control.txt`, or what
+`LARP_CONTROL` names) is read by the mod too, as the standalone loader doesn't:
+`mod sixm join <host:port> <fingerprint>` and `mod sixm disconnect` lines
+added while the game runs are taken. `no-control.txt` in the same data folder
+turns this off.
+
 **F8** opens sixm's console: `servers` lists servers, `join 1` joins one,
 `name <name>` sets your name, `outfit` lists what you wear, `help` shows the
 rest. **T** opens the chat: `/players` lists everyone with their ids, `/tp <name or #id>` takes you beside a player (a far one takes about 15 seconds: up, across, then down, so the game is not overloaded),

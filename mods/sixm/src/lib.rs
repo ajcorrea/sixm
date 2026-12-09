@@ -21,6 +21,7 @@ use larp_mod_api::{Guid, Mod, Vector3, game, larp_mod};
 
 mod browse;
 mod combat;
+mod control;
 mod crashfix;
 mod damage;
 mod drive;
@@ -143,6 +144,7 @@ fn main(m: Mod) {
         timed(&ticker, "ride", || ride::tick(&ticker));
         timed(&ticker, "browse", || browse::tick(&ticker));
         timed(&ticker, "menu", || menu::tick(&ticker));
+        timed(&ticker, "control", || control::tick(&ticker));
         timed(&ticker, "update", || update::tick(&ticker, net::view().is_some_and(|v| v.id.is_some())));
         // The server's resources (they take the network's events net's
         // tick queued, and the typed text), then the console (F8).
@@ -154,6 +156,11 @@ fn main(m: Mod) {
     m.on_unload(pose::unhook);
     let replier = m.clone();
     m.on_command("sixm", move |line| {
+        // A join larp passes on that the mod read from the control file
+        // already (or the other way round) is run once.
+        if control::command_in(&format!("mod sixm {line}")).is_some() && !control::first(line) {
+            return;
+        }
         let answer = command(&replier, line).unwrap_or_else(|e| format!("error: {e}"));
         // One reply per line: a control answer shows its replies, a line each.
         for l in answer.lines() {
