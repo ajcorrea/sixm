@@ -87,6 +87,10 @@ cargo build --release -p sixm-server -p sixm
 cargo test -p larp-net -p sixm-script -p sixm-server -p sixm
 ```
 
+The server also builds and runs on Linux (`cargo build --release -p
+sixm-server`; `apps/sixm-server/package.sh` packages it; a `Dockerfile` and a
+systemd unit are in the repository). The mod is Windows only.
+
 ## Licence
 
 GPL-3.0-or-later (`LICENSE`). The natives list in

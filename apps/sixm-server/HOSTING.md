@@ -170,6 +170,42 @@ start it again. Keep `server.toml`, `admins.txt`, the key and certificate,
 and your own resources. Look at the new package's `resources/chat` for
 changes to the chat, if you changed your copy.
 
+## On Linux
+
+The same server runs on Linux (x86-64). Use the Linux package,
+`sixm-server-linux-x86_64-p<N>.tar.gz`: unpack it, look over
+`server.toml`, then `./start.sh`. Everything above holds, with
+`sixm-server` for `sixm-server.exe`; open the UDP port in the firewall
+(`sudo ufw allow 30120/udp`, for one). `docker stop`, `systemctl stop` and
+Ctrl+C all stop it cleanly, taking it off the list.
+
+**Several servers on one machine:** a folder each, each with its own `bind`
+port in `server.toml` (30120, 30121, ...) and its own key and certificate.
+
+**systemd:** `deploy/systemd/sixm-server@.service` (in the source) runs one
+server per folder under `/srv/sixm`: `systemctl enable --now
+sixm-server@one`. Its comments have the steps.
+
+**Docker:** the repository's `Dockerfile` builds an image whose `/data` is
+the server's folder (filled with the defaults on the first start):
+
+```
+docker build -t sixm-server .
+docker run -d --name sixm1 -p 30120:30120/udp -v sixm1:/data sixm-server
+docker run -d --name sixm2 -p 30121:30120/udp -v sixm2:/data sixm-server
+```
+
+Each container keeps its port 30120 inside; the host port is what players
+use. Settings go in `/data/server.toml` or as flags after the image's name.
+
+**Build it yourself:** `cargo build --release -p sixm-server`, then
+`apps/sixm-server/package.sh` makes the package in `dist/`.
+
+**Tunnels:** players reach the server over UDP (QUIC). A tunnel must carry
+UDP from anyone on the internet: Cloudflare Tunnel's public hostnames carry
+HTTP only, so they won't do; forward the port, or use a UDP tunnel
+(playit.gg) or a relay on a machine with a public address.
+
 ## Troubleshooting
 
 - **No one can join over the internet:** check the forwarded port is UDP

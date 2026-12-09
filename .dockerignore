@@ -1,0 +1,4 @@
+target
+dist
+.git
+apps/sixm-list/node_modules
