@@ -16,7 +16,7 @@ use larp_net::update::{FROM, fetch};
 /// This build. Raised for every release: only a higher one replaces it.
 pub const BUILD: u32 = 23;
 /// The release key's public half.
-const KEY: &str = "4ff860b1fac61cad8bddc5d74929ec740df2a81506e20d71ad8309efe26e0377";
+const KEY: &str = "e0cdc14f8cec962a68d226bc7842fc64568f0819dd6bd4929b865b270412ee73";
 
 type Found = Result<Option<(u32, Vec<u8>)>, String>;
 
