@@ -17,6 +17,9 @@ use std::process::Command;
 const KEY: &str = r"HKCU\Software\Classes\sixm";
 
 pub fn links(what: &str) -> Result<String, String> {
+    if !cfg!(windows) {
+        return Err("`links` is for players' Windows PCs (it opens the game); a server on this system doesn't need it".into());
+    }
     match what {
         "install" => install(),
         "uninstall" => {
