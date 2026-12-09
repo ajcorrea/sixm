@@ -1,0 +1,47 @@
+# Builds and tests the server on Linux. A published release gets the Linux
+# package (sixm-server-linux-x86_64-p<N>.tar.gz) as an asset.
+name: linux server
+
+on:
+  push:
+    branches: [main, master, linux-server]
+  pull_request:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml names the toolchain; rustup fetches it.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p sixm-server
+      - run: cargo test --release --locked -p larp-net -p sixm-script -p sixm-server
+      - run: apps/sixm-server/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sixm-server-linux
+          path: dist/*.tar.gz
+      - if: github.event_name == 'release'
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/*.tar.gz --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t sixm-server .
+      # The image fills /data, starts, and stops cleanly on SIGTERM.
+      - run: |
+          docker run -d --name t -p 30120:30120/udp sixm-server
+          sleep 3
+          docker stop t
+          docker logs t | tee log.txt
+          grep -q "sixm-server on 0.0.0.0:30120" log.txt
+          grep -q "stopping;" log.txt

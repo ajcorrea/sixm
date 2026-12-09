@@ -1,0 +1,31 @@
+# One sixm server per instance: sixm-server@NAME runs the server in
+# /srv/sixm/NAME (its server.toml, resources, key and certificate).
+#
+#   sudo useradd --system --home /srv/sixm sixm
+#   sudo install -m 755 sixm-server /usr/local/bin/
+#   sudo mkdir -p /srv/sixm/one && cd /srv/sixm/one && sudo sixm-server init
+#   (set a free UDP port in server.toml's bind for each instance)
+#   sudo chown -R sixm /srv/sixm
+#   sudo cp sixm-server@.service /etc/systemd/system/
+#   sudo systemctl enable --now sixm-server@one
+#   journalctl -u sixm-server@one -f
+
+[Unit]
+Description=sixm server %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sixm
+WorkingDirectory=/srv/sixm/%i
+ExecStart=/usr/local/bin/sixm-server
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/sixm/%i
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -560,9 +560,14 @@ fn serve(
                 }
             }
         });
+        // Made once, so a SIGTERM that comes between two turns of the loop
+        // is not missed.
+        let stop = terminated();
+        tokio::pin!(stop);
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => break,
+                _ = &mut stop => break,
                 _ = beats.tick(), if !listed.is_empty() => {
                     for (site, to, last, mode) in &mut listed {
                         let mut listing = to.listing.clone();
@@ -1028,4 +1033,22 @@ fn bot(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A request to stop from the system (SIGTERM: `docker stop`, systemd), on
+/// Linux and the rest of Unix; never on Windows, where Ctrl+C or closing the
+/// window stops the server.
+#[cfg(unix)]
+async fn terminated() {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut term) => {
+            term.recv().await;
+        }
+        Err(_) => std::future::pending().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminated() {
+    std::future::pending().await
 }
