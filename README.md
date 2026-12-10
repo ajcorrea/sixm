@@ -22,6 +22,12 @@ From [Releases](../../releases):
 
 `p<N>` is the protocol: a game and a server must have the same one.
 
+**larp's control file** (`%LOCALAPPDATA%\larp\control.txt`, or what
+`LARP_CONTROL` names) is also read by the mod itself: `mod sixm join
+<host:port> <fingerprint>` and `mod sixm disconnect` lines added while the game
+runs are taken. `no-control.txt` in `%LOCALAPPDATA%\larp\mods-data\sixm`
+turns this off.
+
 sixm needs larp to run; larp isn't part of this repository.
 
 ## Optional fatal crash metadata

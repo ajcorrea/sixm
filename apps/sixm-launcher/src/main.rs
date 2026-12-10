@@ -11,7 +11,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const RELEASE_KEY: &str = "4ff860b1fac61cad8bddc5d74929ec740df2a81506e20d71ad8309efe26e0377";
+const RELEASE_KEY: &str = "e0cdc14f8cec962a68d226bc7842fc64568f0819dd6bd4929b865b270412ee73";
 const JSON_LIMIT: u64 = 1024 * 1024;
 const DLL_LIMIT: u64 = 64 * 1024 * 1024;
 
