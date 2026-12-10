@@ -1,4 +1,5 @@
 use larp_net::update::{FROM, Manifest, fetch, sha256_hex};
+mod portable_host;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -197,6 +198,13 @@ struct Plan {
     options: BTreeMap<String, String>,
     runner: Option<(String, String)>,
 }
+fn neo_root(runner: &Path) -> Option<PathBuf> {
+    let root = runner.parent()?.parent()?;
+    root.join("README-NEO.txt")
+        .is_file()
+        .then(|| root.to_owned())
+}
+
 fn plan(p: Profile, a: &Americas, local: &Path, adjacent: &Path) -> Result<Plan, String> {
     let detected = a.installed_larp();
     let explicit = path(p.larp).or_else(|| env_path("LARP_EXE"));
@@ -240,7 +248,11 @@ fn plan(p: Profile, a: &Americas, local: &Path, adjacent: &Path) -> Result<Plan,
     if !is_exe(&game) || is_larp(&game) {
         return Err(format!("Invalid game executable: {}", game.display()));
     }
-    let local = path(p.local_app_data).unwrap_or_else(|| local.to_owned());
+    let neo = neo_root(&larp);
+    let local = path(p.local_app_data).unwrap_or_else(|| {
+        neo.as_ref()
+            .map_or_else(|| local.to_owned(), |root| root.join("Local"))
+    });
     let d = local.join("larp");
     let mods = path(p.mods)
         .or_else(|| env_path("LARP_MODS"))
@@ -251,15 +263,23 @@ fn plan(p: Profile, a: &Americas, local: &Path, adjacent: &Path) -> Result<Plan,
     let data = path(p.data)
         .or_else(|| env_path("LARP_DATA_DIR"))
         .or_else(|| opt_path("LARP_DATA_DIR"))
-        .unwrap_or_else(|| d.join("data"));
+        .unwrap_or_else(|| {
+            neo.as_ref()
+                .map_or_else(|| d.join("data"), |root| root.join("data"))
+        });
     let cache = path(p.cache)
         .or_else(|| env_path("LARP_CACHE_DIR"))
         .or_else(|| opt_path("LARP_CACHE_DIR"))
         .or_else(|| {
-            text_path(&a.config, "CustomCacheDir")
+            neo.is_none()
+                .then(|| text_path(&a.config, "CustomCacheDir"))
+                .flatten()
                 .filter(|dir| dir.join("pipelines/created-pipelines.bin").is_file())
         })
-        .unwrap_or_else(|| d.join("cache"));
+        .unwrap_or_else(|| {
+            neo.as_ref()
+                .map_or_else(|| d.join("cache"), |root| root.join("cache"))
+        });
     let version = active_id.map(|id| {
         (
             id.to_owned(),
@@ -278,6 +298,22 @@ fn plan(p: Profile, a: &Americas, local: &Path, adjacent: &Path) -> Result<Plan,
         options,
         runner: version,
     })
+}
+
+fn prepare_port_profile(selected: &Plan) -> Result<(), String> {
+    if neo_root(&selected.larp).is_some() {
+        let keys = selected.local.join("larp/mods-data/sixm/keys.txt");
+        fs::create_dir_all(keys.parent().unwrap()).map_err(|e| e.to_string())?;
+        match OpenOptions::new().write(true).create_new(true).open(&keys) {
+            Ok(mut file) => file
+                .write_all(b"menu=HOME\nconsole=F8\n")
+                .map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("Cannot prepare the Neo menu binding: {e}")),
+        }
+        println!("Neo: Home opens SixM for new profiles; existing key bindings are preserved.");
+    }
+    Ok(())
 }
 fn parse_input(label: &str) -> Result<PathBuf, String> {
     print!("{label}: ");
@@ -406,22 +442,55 @@ fn game_running() -> Result<bool, String> {
     Err("This launcher requires Windows.".into())
 }
 
+#[cfg(windows)]
+fn open_mods_folder(folder: &Path) -> Result<(), String> {
+    fs::create_dir_all(folder)
+        .map_err(|e| format!("Could not create mods folder {}: {e}", folder.display()))?;
+    let windows = env_path("SystemRoot").ok_or("Windows SystemRoot is unavailable.")?;
+    Command::new(windows.join("explorer.exe"))
+        .arg(folder)
+        .spawn()
+        .map_err(|e| format!("Could not open mods folder {}: {e}", folder.display()))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_mods_folder(_: &Path) -> Result<(), String> {
+    Err("Opening the mods folder requires Windows.".into())
+}
+
 fn run() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     let mut check = false;
     let mut install_only = false;
     let mut setup = false;
+    let mut open_mods = false;
+    let mut mods_arg = None;
     let mut profile_arg = None;
     let mut americas_arg = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--verify-host-package") => {
+                portable_host::verify()?;
+                println!("Bundled SixM host verified (API v4).");
+                return Ok(());
+            }
             Some("--help" | "-h" | "/?") => {
-                println!("launcher.bat [--check | --install-only | --setup] [--profile FILE]");
+                println!(
+                    "launcher.bat [--check | --install-only | --setup | --open-mods] [--profile FILE] [--mods-dir FOLDER]"
+                );
                 return Ok(());
             }
             Some("--check") => check = true,
             Some("--install-only") => install_only = true,
             Some("--setup") => setup = true,
+            Some("--open-mods") => open_mods = true,
+            Some("--mods-dir") => {
+                let arg = args.next().ok_or("--mods-dir requires a folder")?;
+                let mut folder = env::current_dir().map_err(|e| e.to_string())?;
+                folder.push(arg);
+                mods_arg = Some(folder);
+            }
             Some("--profile") => {
                 profile_arg = Some(PathBuf::from(
                     args.next().ok_or("--profile requires a file")?,
@@ -435,6 +504,11 @@ fn run() -> Result<(), String> {
             _ => return Err(format!("Unknown option: {}", arg.to_string_lossy())),
         }
     }
+    if open_mods && (check || setup || install_only) {
+        return Err(
+            "--open-mods cannot be combined with --check, --setup or --install-only.".into(),
+        );
+    }
     if check && setup {
         return Err("--check and --setup cannot be combined.".into());
     }
@@ -445,6 +519,10 @@ fn run() -> Result<(), String> {
         None if default_profile.exists() => json(&default_profile)?,
         None => Profile::default(),
     };
+    let saved_mods = p.mods.clone();
+    if let Some(folder) = mods_arg {
+        p.mods = Some(folder);
+    }
     let a = Americas::load(americas_arg.unwrap_or_else(|| local.join("AmericasLauncher")));
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let adjacent = exe.parent().ok_or("Missing launcher folder")?;
@@ -459,6 +537,8 @@ fn run() -> Result<(), String> {
         p.larp = Some(parse_input("LARP runner (larp.exe)")?);
         p.game = Some(parse_input("Game executable")?);
         let selected = plan(p.clone(), &a, &local, adjacent)?;
+        // A per-launch override must not replace the saved mods preference.
+        p.mods = saved_mods;
         save_profile(&p, &default_profile)?;
         selected
     } else {
@@ -475,6 +555,10 @@ fn run() -> Result<(), String> {
         selected.data.display(),
         selected.cache.display()
     );
+    println!("Host: {}", portable_host::target(&selected.larp)?.display());
+    if open_mods {
+        return open_mods_folder(&selected.mods);
+    }
     if check {
         return Ok(());
     }
@@ -483,7 +567,10 @@ fn run() -> Result<(), String> {
             "Close LARP before installing or launching SixM. No files were changed.".into(),
         );
     }
+    portable_host::verify()?;
     update(&selected.mods, game_running)?;
+    portable_host::install(&selected.larp, game_running)?;
+    prepare_port_profile(&selected)?;
     if install_only {
         return Ok(());
     }
@@ -505,11 +592,17 @@ fn run() -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         let logs = selected.local.join("larp/logs");
         fs::create_dir_all(&logs).map_err(|e| format!("Could not prepare the game log: {e}"))?;
-        let log = OpenOptions::new()
+        let mut log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(logs.join("sixm-launcher.log"))
             .map_err(|e| format!("Could not open the game log: {e}"))?;
+        writeln!(
+            log,
+            "\n[SixM Launcher] Startup mod folder: {}",
+            selected.mods.display()
+        )
+        .map_err(|e| format!("Could not write the game log: {e}"))?;
         child
             .creation_flags(0x08000000)
             .stdin(std::process::Stdio::null())
@@ -524,13 +617,23 @@ fn run() -> Result<(), String> {
         .envs(opts)
         .env("LOCALAPPDATA", &selected.local)
         .env("LARP_GAME_DIR", folder)
+        .env("LARP_GAME_EXE", &selected.game)
+        .env("LARP_NO_MODS", "0")
+        .env("SIXM_CLIENT_DLL", selected.mods.join("sixm.dll"))
+        .env(
+            "SIXM_HOST_LOG",
+            selected.local.join("larp/logs/sixm-host.log"),
+        )
         .env("LARP_MODS", &selected.mods)
         .env("LARP_MODS_DIR", &selected.mods)
         .env("LARP_DATA_DIR", &selected.data)
         .env("LARP_CACHE_DIR", &selected.cache)
         .spawn()
         .map_err(|e| format!("Could not launch LARP: {e}"))?;
-    println!("SixM launched.");
+    println!(
+        "Runner started with the bundled SixM host. Startup errors: {}",
+        selected.local.join("larp/logs/sixm-host.log").display()
+    );
     Ok(())
 }
 fn main() -> ExitCode {
@@ -586,6 +689,54 @@ mod tests {
             options: Value::Null,
         };
         assert!(a.installed_larp().unwrap().is_none());
+    }
+    #[test]
+    fn neo_defaults_keep_cache_separate_and_preserve_existing_bindings() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let neo = root.join("LarpNeo");
+        fs::create_dir_all(neo.join("bin")).unwrap();
+        let larp = neo.join("bin/larp.exe");
+        let game = root.join("game.exe");
+        fs::write(&larp, []).unwrap();
+        fs::write(&game, []).unwrap();
+        fs::write(neo.join("README-NEO.txt"), "Neo").unwrap();
+        let regular_cache = root.join("regular-cache");
+        fs::create_dir_all(regular_cache.join("pipelines")).unwrap();
+        fs::write(
+            regular_cache.join("pipelines/created-pipelines.bin"),
+            "keep",
+        )
+        .unwrap();
+        let a = Americas {
+            dir: root.into(),
+            config: serde_json::json!({"CustomCacheDir":regular_cache}),
+            options: Value::Null,
+        };
+        let selected = plan(
+            Profile {
+                larp: Some(larp),
+                game: Some(game),
+                ..Default::default()
+            },
+            &a,
+            root,
+            root,
+        )
+        .unwrap();
+        assert_eq!(selected.cache, neo.join("cache"));
+        assert_eq!(selected.data, neo.join("data"));
+        assert_eq!(selected.local, neo.join("Local"));
+        prepare_port_profile(&selected).unwrap();
+        let keys = selected.local.join("larp/mods-data/sixm/keys.txt");
+        assert!(fs::read_to_string(&keys).unwrap().contains("menu=HOME"));
+        fs::write(&keys, "menu=F9\n").unwrap();
+        prepare_port_profile(&selected).unwrap();
+        assert_eq!(fs::read_to_string(keys).unwrap(), "menu=F9\n");
+        assert_eq!(
+            fs::read(regular_cache.join("pipelines/created-pipelines.bin")).unwrap(),
+            b"keep"
+        );
     }
     #[test]
     #[ignore = "downloads the current signed SixM release, without changing the real game"]

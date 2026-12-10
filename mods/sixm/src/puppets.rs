@@ -185,6 +185,7 @@ const SWING_WAIT: Duration = Duration::from_millis(600);
 /// The least time between two clears of a fight the game started itself.
 const FIGHT_CLEAR_EVERY: Duration = Duration::from_millis(500);
 const SPAWN_WAIT: Duration = Duration::from_secs(5);
+const PLAYER_SPAWN_PROOF: Duration = Duration::from_secs(14);
 /// How long a new puppet ped stands before its first task.
 const FRESH: Duration = Duration::from_millis(1000);
 const FIND_RADIUS: f32 = 4.0;
@@ -208,16 +209,19 @@ const MADE_WITHIN: f32 = 8.0;
 
 /// Identity scope is server-defined; no local handle or player name is logged.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum VehicleKey { Player(u32), Npc(u32), Shared(u32) }
+pub(crate) enum VehicleKey { Player(u32), Npc(u32), Shared(u32), Manual(u32) }
 impl VehicleKey {
-    fn live(self, view:&View)->bool {match self {Self::Player(id)=>view.players.contains_key(&id),Self::Npc(id)|Self::Shared(id)=>view.objects.contains_key(&id)}}
+    fn live(self, view:&View)->bool {match self {Self::Player(id)=>view.players.contains_key(&id),Self::Npc(id)|Self::Shared(id)|Self::Manual(id)=>view.objects.contains_key(&id)}}
+    fn bind_window(self) -> Duration {
+        if matches!(self, Self::Manual(_)) { Duration::from_secs(18) } else { SPAWN_WAIT * 2 }
+    }
     fn diag(self,m:&Mod, reason:usize){
         // At most one local log per reason every five seconds, regardless of population.
         static LAST: Mutex<[Option<Instant>;10]>=Mutex::new([None;10]);
         let mut last=LAST.lock().unwrap_or_else(|e|e.into_inner()); let t=Instant::now();
         if last[reason].is_some_and(|at|t.duration_since(at)<Duration::from_secs(5)){return}
         last[reason]=Some(t);drop(last);
-        let (kind,id)=match self{Self::Player(id)=>(1,id),Self::Npc(id)=>(2,id),Self::Shared(id)=>(3,id)};
+        let (kind,id)=match self{Self::Player(id)=>(1,id),Self::Npc(id)=>(2,id),Self::Shared(id)|Self::Manual(id)=>(3,id)};
         m.log(&format!("vehicle_bind kind={kind} id={id} reason={reason}"));
     }
 }
@@ -232,11 +236,11 @@ const MAX_REQUESTS:usize=128;
 static AWAITED: Mutex<Vec<Awaited>>=Mutex::new(Vec::new());
 fn awaited()->std::sync::MutexGuard<'static,Vec<Awaited>> {
     let mut a=AWAITED.lock().unwrap_or_else(|e|e.into_inner());
-    for w in a.iter_mut(){if w.since.elapsed()>=SPAWN_WAIT*2 { w.before=None; }}
+    for w in a.iter_mut(){if w.since.elapsed()>=w.key.bind_window() { w.before=None; }}
     a
 }
 pub fn on_its_way(model:u64, at:Vector3)->bool {
-    awaited().iter().any(|w|w.model==model && w.since.elapsed()<SPAWN_WAIT*2 && w.at.distance(at)<MADE_WITHIN)
+    awaited().iter().any(|w|w.model==model && w.since.elapsed()<w.key.bind_window() && w.at.distance(at)<MADE_WITHIN)
 }
 fn hold_vehicle(key:VehicleKey,model:u64){if let Some(w)=awaited().iter_mut().find(|w|w.key==key && w.model==model){w.before=None;}}
 // Process only local counters. No network transmission or live coordinates.
@@ -269,10 +273,12 @@ fn made_car(m:&Mod,key:VehicleKey,model:u64,at:Vector3)->Choice<Guid>{
     if !can_probe(key,model){return Choice::Wait}
     workload(1);
     let Some(all)=crate::pool::vehicle_snapshot() else{return Choice::Wait};
-    let fresh:Vec<_>={
+    let (fresh, radius): (Vec<_>, _) = {
         let waits=awaited();
-        let Some(before)=waits.iter().find(|w|w.key==key && w.model==model).and_then(|w|w.before.as_ref()) else {return Choice::Wait};
-        all.into_iter().filter(|g|!before.contains(&(g.low,g.high))).collect()
+        let Some(request)=waits.iter().find(|w|w.key==key && w.model==model) else {return Choice::Wait};
+        let Some(before)=request.before.as_ref() else {return Choice::Wait};
+        let radius = if request.since.elapsed() >= SPAWN_WAIT * 2 { 3.0 } else { MADE_WITHIN };
+        (all.into_iter().filter(|g|!before.contains(&(g.low,g.high))).collect(), radius)
     };
     if fresh.is_empty(){return Choice::Wait}
     let Some(local)=occupied_by_us(m) else{return Choice::Wait};
@@ -281,8 +287,10 @@ fn made_car(m:&Mod,key:VehicleKey,model:u64,at:Vector3)->Choice<Guid>{
         let model_here=world::model_of(m,g);
         if model_here.is_some_and(|value|value!=model){return Ok(None)}
         let loc=game::coords(m,g).map(|v|v.distance(at));
-        match vehicle_binding::candidate(g,model,model_here,loc,MADE_WITHIN)? {
-            Some(g) if world::ped_in_seat(m,g,-1).is_none()=>Ok(Some(g)),_=>Ok(None)
+        match vehicle_binding::candidate(g,model,model_here,loc,radius)? {
+            Some(g) => match world::seat_occupant(m,g,-1) {
+                Some(None) => Ok(Some(g)), Some(Some(_)) => Ok(None), None => Err(()),
+            }, _=>Ok(None)
         }
     });
     vehicle_binding::resolve(candidates)
@@ -312,8 +320,80 @@ impl Slot {
     }
 }
 
+#[derive(Default,Debug)]
+struct PlayerSpawnProof {
+    before: std::collections::HashSet<Guid>,
+    next_probe: Option<Instant>,
+    ambiguous: bool,
+    retried_here: bool,
+    waiting_reported: bool,
+}
+
+impl PlayerSpawnProof {
+    fn claim(&mut self,m:&Mod,model:u64,at:Vector3)->Option<Guid>{
+        let now=Instant::now();
+        if self.ambiguous || self.next_probe.is_some_and(|t|now<t) {return None;}
+        self.next_probe=Some(now+Duration::from_millis(160));
+        let local=game::player_ped(m)?;
+        let all=crate::pool::ped_snapshot()?;
+        let eligible=ped_identity::new_handles(&self.before,all.into_iter()).map(|g|{
+            if local==g || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g) || crate::npcs::is_shared(g) {return Ok(None);}
+            let live=world::model_of(m,g).filter(|v| *v!=0);
+            if live.is_some_and(|v|v!=model) {return Ok(None);}
+            let d=game::coords(m,g).map(|v|v.distance(at));
+            vehicle_binding::candidate(g,model,live,d,FIND_RADIUS)
+        });
+        match vehicle_binding::resolve(eligible) {
+            Choice::Unique(g) => Some(g),
+            Choice::Wait => None,
+            Choice::Ambiguous => {
+                // A later departure from the area can't establish which ped was ours.
+                self.ambiguous=true;
+                m.log(&format!("player_spawn model={model:016x} result=ambiguous"));
+                None
+            }
+        }
+    }
+}
+fn stationary_retry(age:Duration,retried:bool,ambiguous:bool)->bool {
+    !retried && !ambiguous && age>=PLAYER_SPAWN_PROOF
+}
+/// An expected player replica must not be exported or retired as ambient
+/// traffic between asynchronous creation and its first successful bind probe.
+pub(crate) fn pending_player_ped(g:Guid,model:u64,at:Vector3)->bool {
+    puppets().by_player.values().any(|p| matches!(p.ped,
+        Slot::Asked{model:m,at:there,since,..} if m==model && since.elapsed()<=PLAYER_SPAWN_PROOF &&
+        !p.player_spawn.before.contains(&g) && there.distance(at)<FIND_RADIUS))
+}
+#[cfg(test)]
+mod player_spawn_recovery_tests {
+    use super::*;
+    #[test] fn stationary_retry_is_bounded_and_never_resolves_ambiguity_by_respawning(){
+        assert!(!stationary_retry(SPAWN_WAIT,false,false));
+        assert!(!stationary_retry(SPAWN_WAIT*2,false,false));
+        assert!(stationary_retry(PLAYER_SPAWN_PROOF,false,false));
+        assert_eq!(player_spawn_preset(Some(17), false), Some(17));
+        assert_eq!(player_spawn_preset(Some(17), true), None);
+        assert!(!stationary_retry(SPAWN_WAIT*10,true,false));
+        assert!(!stationary_retry(SPAWN_WAIT*10,false,true));
+    }
+}
+fn player_spawn_preset(preset: Option<u32>, retry: bool) -> Option<u32> {
+    // Keep the exact actor model. If the inline outfit never became visible,
+    // don't repeat the same creation-only selector; ordinary gear applies later.
+    if retry { None } else { preset }
+}
+fn pending_ped_at(model:u64,at:Vector3)->bool{
+    let all=puppets();
+    let near = |p: &Puppet, limit| matches!(p.ped, Slot::Asked{model:m,at:there,since,..}
+        if m==model && since.elapsed()<=limit && there.distance(at)<2.0*FIND_RADIUS);
+    all.by_player.values().any(|p| near(p, PLAYER_SPAWN_PROOF))
+        || all.by_object.values().any(|p| near(p, SPAWN_WAIT))
+}
 #[derive(Debug)]
 struct Puppet {
+    player_spawn: PlayerSpawnProof,
+    npc_spawn: NpcSpawnProof,
     ped: Slot,
     ped_missing_since: Option<Instant>,
     window: crate::stats::Window,
@@ -321,6 +401,7 @@ struct Puppet {
     steering: Option<(f32, Instant, f32)>,
     /// Its player's clock against ours, steadied (see [`steady`]).
     clock: Option<f64>,
+    motion_lead: Option<(Instant, Duration)>,
     /// How much its car shakes: its velocity last tick, and the changes in it
     /// since the last report, flat and vertical (sum, sum, count).
     shake: (Option<Vector3>, f32, f32, u32),
@@ -332,6 +413,7 @@ struct Puppet {
     look: Option<Vec<u32>>,
     look_epoch: crate::outfit::LookEpoch,
     look_variants: Vec<(u32,u32)>,
+    look_preset: Option<u32>,
     dressed: crate::outfit::Dressed,
     vehicle: Slot,
     /// When the last go-to was given, at what pace, along what heading.
@@ -354,9 +436,8 @@ struct Puppet {
     error_sum: f32,
     error_max: f32,
     snaps: u32,
-    /// Ticks in a row the car sat lower than its driver's with no climb: forced up after two.
-    force_z: u8,
     vehicle_tick: Option<(Guid, Instant)>,
+    cabin_bias: (f32, f32),
     /// Where the car was last read when that changed, since when it has not moved, and when it was last freed.
     last_at: Option<Vector3>,
     /// When the car's place last read differently.
@@ -449,7 +530,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), dressed: Default::default(), vehicle: Slot::None, tasked: None, health: 0, weapon: 0, armed_at: None, seated_check: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, force_z: 0, vehicle_tick: None, last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, yields: 0, jumping: false, jumped_at: None, jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, struck_at: None, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, shake: (None, 0.0, 0.0, 0), clock: None, steering: None, window: Default::default() }
+        Puppet { player_spawn: Default::default(), npc_spawn: Default::default(), ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, tasked: None, health: 0, weapon: 0, armed_at: None, seated_check: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, yields: 0, jumping: false, jumped_at: None, jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, struck_at: None, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, window: Default::default() }
     }
 }
 
@@ -501,7 +582,9 @@ pub(crate) fn steer_copy(m: &Mod, veh: Guid, history: &VecDeque<(PlayerState, In
     let now = Instant::now();
     let history = one_sender(history);
     let trim = steady(&mut kept.0.clock, &history, now);
-    let s = sample_at(&history, now, lead(rtt, true), trim)?;
+    let compensation = steady_lead(&mut kept.0.motion_lead, motion_lead(rtt, true, &history), now);
+    let s = sample_at(&history, now, compensation, trim)?;
+    kept.0.last_rtt_ms = rtt.map_or(-1.0, |d| d.as_secs_f32() * 1000.0);
     steer_vehicle(m, &mut kept.0, veh, &s);
     Some(kept.0.doing)
 }
@@ -596,6 +679,13 @@ pub fn is_puppet(g: Guid) -> bool {
 /// NPC object `id`'s clone here, taken out of the puppets and left standing:
 /// the object became ours, so its clone is now the real one.
 pub(crate) fn known_npc(id:u32)->bool { puppets().by_object.contains_key(&id) }
+
+/// Only bound network NPCs can replace the local crowd.
+pub(crate) fn bound_npc_guids() -> Vec<(u32, Guid, Option<Guid>)> {
+    puppets().by_object.iter().filter_map(|(&id, p)| {
+        Some((id, p.ped.guid()?, p.vehicle.guid()))
+    }).collect()
+}
 
 pub fn take_npc(id: u32) -> Option<Guid> {
     puppets().by_object.remove(&id).and_then(|p| p.ped.guid())
@@ -765,6 +855,43 @@ fn lead(rtt: Option<Duration>, driving: bool) -> Duration {
     if driving { one_way } else { one_way / 2 }
 }
 
+/// Bound prediction at high RTT; back off when packets arrive unevenly.
+fn motion_lead(rtt: Option<Duration>, driving: bool, history: &VecDeque<(PlayerState, Instant)>) -> Duration {
+    let requested = lead(rtt, driving);
+    if history.len() < 5 {
+        return requested.min(Duration::from_millis(if driving { 110 } else { 80 }));
+    }
+    let (reference, first) = history[0];
+    let mut offsets: Vec<_> = history.iter().map(|(s, at)| {
+        let arrival = at.checked_duration_since(first).map_or_else(
+            || -first.duration_since(*at).as_secs_f64(), |d| d.as_secs_f64()
+        );
+        arrival - (i64::from(s.time) - i64::from(reference.time)) as f64 / 1000.0
+    }).collect();
+    offsets.sort_by(f64::total_cmp);
+    let spread_ms = (offsets[offsets.len() * 3 / 4] - offsets[offsets.len() / 4]) * 1000.0;
+    let cap_ms = if driving { 185.0 } else { 110.0 };
+    requested.min(Duration::from_millis((cap_ms - spread_ms * 1.5).max(35.0) as u64))
+}
+
+// Don't move the playback clock by the size of a sudden jitter estimate.
+fn steady_lead(kept: &mut Option<(Instant, Duration)>, desired: Duration, now: Instant) -> Duration {
+    let next = match *kept {
+        Some((at, old)) => {
+            let step = now.saturating_duration_since(at).min(Duration::from_millis(50)) / 4;
+            desired.clamp(old.saturating_sub(step), old + step)
+        }
+        None => desired,
+    };
+    *kept = Some((now, next));
+    next
+}
+
+fn same_motion(a: &PlayerState, b: &PlayerState) -> bool {
+    a.model == b.model && a.vehicle == b.vehicle
+        && (a.vehicle == 0 || (a.seat == b.seat && (a.flags ^ b.flags) & flags::DRIVER == 0))
+}
+
 /// The state `player` should show now: [`DELAY`] behind the newest on its
 /// clock, less `lead` for what the network held it back.
 pub fn sample(history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Duration) -> Option<PlayerState> {
@@ -837,6 +964,14 @@ fn sample_at(history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Dur
             (a, b, if span > 0.0 { 1.0 + past / span } else { 1.0 })
         }
     };
+    // Discrete changes must not blend a ped into a different vehicle or seat.
+    if !same_motion(a, b) {
+        let mut s = if t < time(b) { *a } else { *b };
+        if t > time(b) && s.vehicle != 0 {
+            predict_vehicle(&mut s, history, t - time(b));
+        }
+        return Some(s);
+    }
     let k = k as f32;
     let lerp = |x: f32, y: f32| x + (y - x) * k;
     let mut s = if k < 0.5 { *a } else { *b };
@@ -884,7 +1019,8 @@ fn carry(s: &mut PlayerState, history: &VecDeque<(PlayerState, Instant)>, past: 
     let along = |s: &PlayerState| s.velocity[1].atan2(s.velocity[0]);
     let (speed, start) = (level(n), along(n));
     let mut turn = 0.0;
-    let older = history.iter().rev().find(|(o, _)| f64::from(n.time.saturating_sub(o.time)) / 1000.0 >= TREND);
+    let older = history.iter().rev().take_while(|(o, _)| same_motion(o, n))
+        .find(|(o, _)| f64::from(n.time.saturating_sub(o.time)) / 1000.0 >= TREND);
     if let Some((o, _)) = older.filter(|(o, _)| o.vehicle == n.vehicle) {
         let dt = n.time.saturating_sub(o.time) as f32 / 1000.0;
         // Hardly moving, the velocity's direction means nothing.
@@ -960,7 +1096,11 @@ pub fn tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)]
         }
         let driving = history.back().is_some_and(|(s, _)| s.vehicle != 0);
         let trim = puppets().by_player.get_mut(id).map_or(0.0, |p| steady(&mut p.clock, history, now));
-        let Some(s) = sample_at(history, now, lead(view.player_rtt.get(id).copied(), driving), trim) else { continue };
+        let rtt = view.player_rtt.get(id).copied();
+        let desired = motion_lead(rtt, driving, history);
+        let compensation = puppets().by_player.get_mut(id)
+            .map_or(desired, |p| steady_lead(&mut p.motion_lead, desired, now));
+        let Some(s) = sample_at(history, now, compensation, trim) else { continue };
         // Other puppets' vehicles: a passenger's puppet rides in its driver's.
         let mut hosts: Vec<Host> = puppets()
             .by_player
@@ -982,9 +1122,8 @@ pub fn tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)]
         let mut p = puppets().by_player.remove(id).unwrap_or_else(Puppet::new);
         p.owner_walking_now = now.saturating_duration_since(*received) < Duration::from_millis(500)
             && owner_walking(newest);
-        let rtt = view.player_rtt.get(id).copied();
-        p.last_rtt_ms = rtt.map_or(0.0, |r| r.as_secs_f32() * 1000.0);
-        p.window.frame(*id, history, now, DELAY.saturating_sub(lead(rtt, driving)), rtt);
+        p.last_rtt_ms = rtt.map_or(-1.0, |r| r.as_secs_f32() * 1000.0);
+        p.window.frame(*id, history, now, DELAY.saturating_sub(compensation), rtt);
         let known=match p.ped { Slot::Have {model,..}|Slot::Asked {model,..} => Some(model), _=>None };
         let Some(model)=ped_identity::avatar(s.model,known,|m0|world::model_valid(m,m0)) else {
             p.doing="waiting for remote ped model";
@@ -997,8 +1136,10 @@ pub fn tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)]
             view.looks.get(id).cloned()
         } else { None };
         p.look_variants.clear();
+        p.look_preset = None;
         if p.look.is_some() && let Some(v) = view.look_variants.get(id).filter(|v| v.model == model) {
             p.look_variants.extend_from_slice(&v.pairs);
+            p.look_preset=v.preset.filter(|&k|k!=0);
         }
         let declared=unbound.get(id).is_some_and(|cars|cars.iter().any(|(model,at)|*model==s.vehicle && at.distance(v3(s.pos))<RIDE_NEAR));
         step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared);
@@ -1185,6 +1326,9 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool) -> bool
 
 /// Moves `slot` on toward having an entity of `model` near `at`.
 pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, model: u64, at: Vector3, heading: f32, driver: Option<Guid>) {
+    drive_slot_with_player(m,slot,key,model,at,heading,driver,None)
+}
+fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64,at:Vector3,heading:f32,driver:Option<Guid>,mut proof:Option<(&mut PlayerSpawnProof,Option<u32>)>){
     let vehicle = key.is_some();
     let closest = |m: &Mod, at: Vector3| world::closest_ped(m, at, FIND_RADIUS);
     match *slot {
@@ -1230,7 +1374,9 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
             }
             // A vehicle is not made on top of someone: it waits until the
             // spot is clear.
-            if vehicle && someone_at(m, at, 3.0, driver) {
+            if vehicle && (someone_at(m, at, 3.0, driver)
+                || matches!(key, Some(VehicleKey::Player(_)))
+                    && world::closest_vehicle_read(m, at, 1.8, 0) != Some(None)) {
                 return;
             }
             // A streamed-out replica may now be the player's car. Never replace that
@@ -1241,7 +1387,15 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
                 return;
             }
             if !vehicle && !ped_admission::admit() {return;}
-            let before = if vehicle {None} else {closest(m, at)};
+            if let Some((state,_))=proof.as_mut(){
+                if pending_ped_at(model,at) { return; }
+                let Some(full)=crate::pool::ped_snapshot() else { crate::stats::event(format!("ev=player_spawn phase=baseline_unavailable model={model:016x}")); *slot=Slot::Failed{since:Instant::now()};return };
+                state.before=full.into_iter().collect();
+                state.next_probe=None;
+                state.ambiguous=false;
+                state.waiting_reported=false;
+            }
+            let before = if vehicle || proof.is_some() {None} else {closest(m, at)};
             if let Some(key)=key {
                 // One request for a spot at a time: two could not be told apart.
                 {
@@ -1249,7 +1403,7 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
                     use vehicle_binding::Admission;
                     let existing=waits.iter().find(|w|w.key==key && w.model==model);
                     let overlap=waits.iter().any(|w|w.before.is_some() && vehicle_binding::overlaps(w.model==model,w.at.distance(at),MADE_WITHIN));
-                    match vehicle_binding::admission(existing.map(|w|w.before.is_some()),overlap,waits.len()>=MAX_REQUESTS){
+                    match vehicle_binding::admission(existing.map(|w|w.before.is_some()),overlap,waits.iter().filter(|w| w.before.is_some()).count()>=MAX_REQUESTS){
                         Admission::Resume=>{if let Some(w)=existing{*slot=Slot::Asked{model,at:w.at,before:None,since:w.since};}return}
                         Admission::Hold=>{*slot=Slot::HeldVehicle{model};return}
                         Admission::Wait=>{workload(4);key.diag(m,1);*slot=Slot::Failed{since:Instant::now()};return}
@@ -1277,7 +1431,11 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
             let asked = if vehicle {
                 world::request_vehicle(m, model, at, heading)
             } else {
-                let result=world::request_ped(m, model, at, heading);
+                let result=if let Some((state,preset))=proof.as_mut(){
+                    let (ok,used)=world::request_ped_with_preset(m,model,at,heading,player_spawn_preset(*preset,state.retried_here));
+                    if ok { crate::stats::event(format!("ev=player_spawn phase=issued model={model:016x} preset={} retry={}",u8::from(used.is_some()),u8::from(state.retried_here))); }
+                    ok
+                }else{world::request_ped(m, model, at, heading)};
                 ped_admission::returned(result);
                 result
             };
@@ -1292,6 +1450,31 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
                 *slot = Slot::Failed { since: Instant::now() };
                 return;
             }
+            // Keep one bounded stationary recovery; every resubmission takes a
+            // new complete baseline, so earlier, already-present actors are excluded.
+            if let Some((state,_))=proof.as_mut() {
+                let age = since.elapsed();
+                if age >= SPAWN_WAIT && !state.waiting_reported {
+                    state.waiting_reported = true;
+                    crate::stats::event(format!("ev=player_spawn phase=awaiting_confirmation model={asked_model:016x} ambiguous={} retry={}",u8::from(state.ambiguous),u8::from(state.retried_here)));
+                }
+                // Keep the original baseline and continue probing after the
+                // first warning; clearing it made late arrivals unbindable.
+                if age >= PLAYER_SPAWN_PROOF {
+                    if !state.before.is_empty() {
+                        state.before.clear();
+                        crate::stats::event(format!("ev=player_spawn phase=unresolved model={asked_model:016x} ambiguous={} retry={}",u8::from(state.ambiguous),u8::from(state.retried_here)));
+                    }
+                    if asked_at.distance(at)>2.0*FIND_RADIUS {
+                        state.retried_here=false;
+                        *slot=Slot::None;
+                    } else if stationary_retry(age,state.retried_here,state.ambiguous) {
+                        state.retried_here=true;
+                        *slot=Slot::None;
+                    }
+                    return;
+                }
+            }
             let player = game::player_ped(m);
             let candidate=if let Some(key)=key {
                 if asked_model!=model {hold_vehicle(key,asked_model);*slot=Slot::None;key.diag(m,5);return}
@@ -1300,7 +1483,7 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
                     Choice::Wait=>None,
                     Choice::Ambiguous=>{ workload(2);hold_vehicle(key,model);*slot=Slot::HeldVehicle{model};key.diag(m,2);return }
                 }
-            } else {closest(m,asked_at)};
+            } else if let Some((state,_))=proof.as_mut(){state.claim(m,asked_model,asked_at)} else {closest(m,asked_at)};
             let found = candidate.filter(|g| {
                 Some(*g) != before
                     && Some(*g) != player
@@ -1312,10 +1495,11 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
             });
             match found {
                 Some(guid) => {
+                    if let Some((state,_))=proof.as_mut(){state.before.clear();state.retried_here=false;crate::stats::event(format!("ev=player_spawn phase=bound model={asked_model:016x}"));}
                     m.log(&format!("puppet: found {guid}; placing"));
-                    world::set_coords(m, guid, at);
-                    world::set_heading(m, guid, heading);
                     if !vehicle {
+                        world::set_coords(m, guid, at);
+                        world::set_heading(m, guid, heading);
                         m.log("puppet: obedient");
                         world::make_obedient(m, guid);
                     }
@@ -1326,8 +1510,8 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
                     m.log("puppet: settled");
                     *slot = Slot::Have { guid, model: asked_model };
                 }
-                None if vehicle && since.elapsed() >= SPAWN_WAIT*2 => { if let Some(key)=key{workload(3);hold_vehicle(key,model);key.diag(m,3);} *slot=Slot::HeldVehicle{model}; }
-                None if !vehicle && since.elapsed() > SPAWN_WAIT => { ped_admission::timeout(); *slot = Slot::Failed { since: Instant::now() }; }
+                None if key.is_some_and(|k| since.elapsed() >= k.bind_window()) => { if let Some(key)=key{workload(3);hold_vehicle(key,model);key.diag(m,3);} *slot=Slot::HeldVehicle{model}; }
+                None if !vehicle && proof.is_none() && since.elapsed() > SPAWN_WAIT => { ped_admission::timeout(); *slot = Slot::Failed { since: Instant::now() }; }
                 None => {}
             }
         }
@@ -1340,11 +1524,154 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
     }
 }
 
+/// Unlike a nearest-ped result, a local snapshot proves the candidate was
+/// not already here when this particular CREATE_PED was submitted.
+#[derive(Default, Debug)]
+struct NpcSpawnProof {
+    before: std::collections::HashSet<Guid>,
+    checked: Option<Instant>,
+    failed: Option<(u64, Vector3)>,
+}
+
+const NPC_PENDING_LIMIT: usize = 3;
+const NPC_DISCOVERY_EVERY: Duration = Duration::from_millis(180);
+
+type NpcPoolSample = (Instant, std::sync::Arc<[Guid]>);
+static NPC_AFTER: Mutex<Option<(Instant, Option<std::sync::Arc<[Guid]>>)>> = Mutex::new(None);
+
+fn npc_pool_sample(now: Instant) -> Option<NpcPoolSample> {
+    let mut cached = NPC_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+    if cached.as_ref().is_none_or(|(when, _)| now.saturating_duration_since(*when) >= NPC_DISCOVERY_EVERY) {
+        *cached = Some((now, crate::pool::ped_snapshot().map(Into::into)));
+    }
+    cached.as_ref().and_then(|(when, all)| Some((*when, all.clone()?)))
+}
+
+fn npc_can_submit(failed: Option<(u64, Vector3)>, model: u64, target: Vector3) -> bool {
+    failed.is_none_or(|(old_model, old)| old_model != model || old.distance(target) > 2.0 * FIND_RADIUS)
+}
+
+fn npc_probe_due(sampled: Instant, submitted: Instant, checked: Option<Instant>) -> bool {
+    sampled > submitted && checked != Some(sampled)
+}
+
+fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32) {
+    match p.ped {
+        Slot::Have { guid, model: had } => {
+            match world::existence(m, guid) {
+                Some(false) => p.ped = Slot::None,
+                Some(true) if had != model && world::model_of(m, guid) == Some(had) => {
+                    retire(m, guid);
+                    p.ped = Slot::None;
+                }
+                Some(true) if world::model_of(m, guid).is_some_and(|actual| actual != had) => {
+                    // A recycled GUID is not this replica; do not touch it.
+                    p.ped = Slot::None;
+                }
+                _ => {}
+            }
+        }
+        Slot::None => {
+            let now = Instant::now();
+            if !npc_can_submit(p.npc_spawn.failed, model, at) || pending_ped_at(model, at) {
+                return;
+            }
+            let active = puppets().by_object.values().filter(|p| matches!(
+                p.ped, Slot::Asked {since, ..} if now.saturating_duration_since(since) <= SPAWN_WAIT
+            )).count();
+            if active >= NPC_PENDING_LIMIT || !world::load_model(m, model) || !ped_admission::admit() {
+                return;
+            }
+            let Some(all) = crate::pool::ped_snapshot() else { return };
+            p.npc_spawn.before = all.into_iter().collect();
+            p.npc_spawn.checked = None;
+            let asked = world::request_ped(m, model, at, heading);
+            ped_admission::returned(asked);
+            if asked {
+                p.ped = Slot::Asked { model, at, before: None, since: Instant::now() };
+            } else {
+                p.npc_spawn.failed = Some((model, at));
+                p.npc_spawn.before.clear();
+            }
+        }
+        Slot::Asked { model: asked, at: origin, since, .. } => {
+            if model != asked || origin.distance(at) > 2.0 * FIND_RADIUS || since.elapsed() > SPAWN_WAIT {
+                if since.elapsed() > SPAWN_WAIT { ped_admission::timeout(); }
+                p.npc_spawn.failed = Some((asked, origin));
+                p.npc_spawn.before.clear();
+                p.ped = Slot::None;
+                return;
+            }
+            let Some((sampled, all)) = npc_pool_sample(Instant::now()) else { return };
+            if !npc_probe_due(sampled, since, p.npc_spawn.checked) { return }
+            p.npc_spawn.checked = Some(sampled);
+            let Some(local) = game::player_ped(m) else { return };
+            let candidates = ped_identity::new_handles(&p.npc_spawn.before, all.iter().copied()).map(|g| {
+                if g == local || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g)
+                    || crate::skin::is_own(g) || crate::npcs::is_shared(g) {
+                    return Ok(None);
+                }
+                let live = world::model_of(m, g).filter(|v| *v != 0);
+                if live.is_some_and(|candidate| candidate != asked) {return Ok(None)}
+                let loc = game::coords(m, g);
+                let Some(g) = vehicle_binding::candidate(g, asked, live, loc.map(|v| v.distance(origin)), FIND_RADIUS)? else {return Ok(None)};
+                if loc.is_some_and(|at| pending_player_ped(g, asked, at)) {return Ok(None)}
+                use larp_mod_api::{Args, natives as n};
+                // Ambient, including a new unrelated one, is not ours.
+                match m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g)).map(|r| r.int()) {
+                    Some(8) => Ok(Some(g)),
+                    Some(_) => Ok(None),
+                    None => Err(()),
+                }
+            });
+            match vehicle_binding::resolve(candidates) {
+                Choice::Unique(guid) => {
+                    p.npc_spawn.before.clear();
+                    p.npc_spawn.failed = None;
+                    world::set_coords(m, guid, at);
+                    world::set_heading(m, guid, heading);
+                    world::make_obedient(m, guid);
+                    p.ped = Slot::Have { guid, model: asked };
+                }
+                Choice::Ambiguous => {
+                    p.npc_spawn.before.clear();
+                    p.npc_spawn.failed = Some((asked, origin));
+                    p.ped = Slot::None;
+                }
+                Choice::Wait => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod npc_discovery_tests {
+    use super::*;
+    #[test]
+    fn retry_requires_disjoint_site_or_changed_model() {
+        let origin = Vector3::new(0., 0., 0.);
+        let failed = Some((7, origin));
+        assert!(!npc_can_submit(failed, 7, origin));
+        assert!(!npc_can_submit(failed, 7, Vector3::new(FIND_RADIUS, 0., 0.)));
+        assert!(npc_can_submit(failed, 7, Vector3::new(2. * FIND_RADIUS + 1., 0., 0.)));
+        assert!(npc_can_submit(failed, 8, origin));
+    }
+    #[test]
+    fn probe_requires_an_unseen_post_submit_pool_sample() {
+        let submit = Instant::now();
+        let after = submit + NPC_DISCOVERY_EVERY;
+        assert!(!npc_probe_due(submit, submit, None));
+        assert!(!npc_probe_due(after, submit, Some(after)));
+        assert!(npc_probe_due(after, submit, None));
+    }
+}
+
 fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool) {
     let target = v3(s.pos);
     let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
     let player_replica = matches!(entity, EntityRef::Player(_));
-    if player_replica && !in_vehicle && matches!(p.ped, Slot::None | Slot::Asked { .. })
+    if player_replica && !in_vehicle && matches!(p.ped, Slot::None)
         && player_airborne(s.flags, s.velocity[2])
     {
         p.doing = "waiting for player landing";
@@ -1369,6 +1696,9 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             PlayerPedPresence::Present => match ped_identity::bound(
                 had, model, world::model_of(m, guid), game::player_ped(m) == Some(guid),
             ) {
+                // Late outfit metadata must not make a visible, correctly modeled
+                // replica disappear on vehicle exit. Dress it in place; use a
+                // creation-only preset on its next natural spawn.
                 ped_identity::Bound::Keep => {}
                 ped_identity::Bound::Wait => {
                     p.doing = "waiting to verify player ped model";
@@ -1383,7 +1713,16 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         }
     } else {
         p.ped_missing_since = None;
-        drive_slot(m, &mut p.ped, None, model, target, s.heading, None);
+        if player_replica {
+            let proof = Some((&mut p.player_spawn,p.look_preset));
+            drive_slot_with_player(m, &mut p.ped, None, model, target, s.heading, None,proof);
+        } else {
+            drive_npc_ped(m, p, model, target, s.heading);
+            if let Slot::Have { guid, model: had } = p.ped
+                && (world::existence(m, guid) != Some(true) || world::model_of(m, guid) != Some(had)) {
+                return;
+            }
+        }
     }
     let Slot::Have {guid:ped, model:bound}=p.ped else {
         p.doing = "spawning";
@@ -1528,7 +1867,9 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         let check_due = p.seated_check.is_none_or(|at| at.elapsed() > Duration::from_secs(1));
         if check_due {
             p.seated_check = Some(Instant::now());
-            if world::vehicle_of(m, ped) != Some(veh) {
+            // A private replica can become locally occupied between snapshots.
+            // Do not evict its driver or trust a failed seat lookup.
+            if crate::ride::may_board(world::seat_occupant(m, veh, -1)) {
                 world::put_in(m, ped, veh, -1);
             }
         }
@@ -1905,12 +2246,30 @@ fn vehicle_turn(turn: f32, dt: f32) -> f32 {
     let dt = dt.clamp(0.0, 0.10);
     (turn * (1.0 - (-8.0 * dt).exp())).clamp(-155.0 * dt, 155.0 * dt)
 }
-fn vehicle_snap_range(speed: f32, occupied: bool) -> f32 {
-    SNAP_IN_VEHICLE + SNAP_PER_SPEED * speed + if occupied { 18.0 } else { 0.0 }
+fn vehicle_recovery_due(error: f32, speed: f32, still_for: Duration, cooldown: bool) -> bool {
+    error > 35.0 && speed.abs() < 1.0 && still_for >= Duration::from_secs(1) && cooldown
+}
+
+fn cabin_correction(previous: (f32, f32), desired: (f32, f32), dt: f32) -> (f32, f32) {
+    let (dx, dy) = (desired.0 - previous.0, desired.1 - previous.1);
+    let f = (7.0 * dt.clamp(0.0, 0.10) / dx.hypot(dy).max(0.001)).min(1.0);
+    (previous.0 + dx * f, previous.1 + dy * f)
 }
 
 fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState) {
+    let occupied = occupied_by_us(m);
+    let local_rider = occupied == Some(Some(veh));
+    if local_rider && game::player_ped(m).is_some_and(|me| world::seat_occupant(m, veh, -1) == Some(Some(me))) {
+        p.doing = "holding for local driver authority";
+        return;
+    }
+    let protect = local_rider || occupied.is_none();
     crate::damage::follow(m, veh, s);
+    if crate::damage::wrecked(s) {
+        if p.engine != Some(false) { world::set_engine(m, veh, false); p.engine = Some(false); }
+        p.doing = "replica wreck (no blast)";
+        return;
+    }
     for door in 0..world::DOORS {
         if (p.doors ^ s.doors) & 1 << door != 0 {
             world::set_door(m, veh, door, s.doors & 1 << door != 0);
@@ -1931,8 +2290,9 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState) {
     let error = at.distance(target);
     p.note(error);
     let now = Instant::now();
-    let dt = p.vehicle_tick.replace((veh, now)).filter(|(g, _)| *g == veh)
-        .map_or(1.0 / 30.0, |(_, t)| now.saturating_duration_since(t).as_secs_f32());
+    let prior = p.vehicle_tick.replace((veh, now)).filter(|(g, _)| *g == veh);
+    if prior.is_none() || !protect { p.cabin_bias = (0.0, 0.0); }
+    let dt = prior.map_or(1.0 / 30.0, |(_, t)| now.saturating_duration_since(t).as_secs_f32());
     let driver = p.ped.guid();
     // The game moves a car 30 times a second and our ticks come at the frame
     // rate: every other read shows the same place. Only a read that changed is
@@ -1947,7 +2307,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState) {
     } else if p.still_since.is_none() {
         p.still_since = Some(Instant::now());
     }
-    let stuck = p.still_since.is_some_and(|t| t.elapsed() > Duration::from_millis(250));
+    let still_for = p.still_since.map_or(Duration::ZERO, |t| t.elapsed());
     // The place read is stale every other tick (the game moves the car 30
     // times a second): carried on by the time since it last changed, so the gap
     // the velocity closes does not swing from tick to tick.
@@ -1985,76 +2345,43 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState) {
     // place carried on over a long delay is a little above or below the road.
     let climb = 2.5 + 0.2 * s.velocity[0].hypot(s.velocity[1]);
     let grounded = (target.z - at.z).abs() < 2.0 && s.velocity[2].abs() < climb;
-    let (cx, cy) = vehicle_correction(target.x - at.x, target.y - at.y, gain, s.speed);
+    let correction = vehicle_correction(target.x - at.x, target.y - at.y, gain, s.speed);
+    let (cx, cy) = if protect {
+        p.cabin_bias = cabin_correction(p.cabin_bias, correction, dt);
+        p.cabin_bias
+    } else { correction };
     let v = Vector3::new(
         s.velocity[0] + cx,
         s.velocity[1] + cy,
-        if grounded { moving.z } else { s.velocity[2] + ((target.z - at.z) * gain).clamp(-3.0, 3.0) },
+        if grounded || protect { moving.z } else { s.velocity[2] + ((target.z - at.z) * gain).clamp(-3.0, 3.0) },
     );
-    let sunk = target.z - at.z;
-    let repair_z = sunk > 0.4 && sunk < 10.0 && s.velocity[2].abs() < 0.01;
-    // Do not warp an occupied cabin for an ordinary bump or short physics stall.
-    // Unknown occupancy also gets conservative treatment on the recovery path.
-    let recovery = repair_z || stuck || error > vehicle_snap_range(s.speed, false);
-    let occupied = recovery && occupied_by_us(m).is_none_or(|g| g == Some(veh));
-    let snap_at = vehicle_snap_range(s.speed, occupied);
-    // A car that sits lower than its driver's with no climb in it is sunk into
-    // the road: put up to the driver's height, after two ticks in a row so that
-    // a bump does not do it.
-    if repair_z && !occupied {
-        p.force_z += 1;
-        if p.force_z > 2 {
-            world::set_coords(m, veh, Vector3::new(at.x, at.y, target.z));
-            p.force_z = 0;
-        }
-    } else {
-        p.force_z = 0;
-    }
-    let why = if someone_ahead(m, v, at, driver) {
+    // Never teleport normal moving traffic as a correction. Only allow a
+    // settled, abandoned-location recovery into a clear destination.
+    let why = if !protect && someone_ahead(m, v, at, driver) {
         Some("stopped for someone ahead")
-    } else if error > snap_at && someone_at(m, target, 3.0, driver) {
-        Some("waiting: someone where it should be")
-    } else {
-        None
-    };
+    } else { None };
     if let Some(why) = why {
-        if p.yields == 0 {
-            m.log(&format!("puppet: vehicle {why}"));
-        }
+        if p.yields == 0 { m.log(&format!("puppet: vehicle {why}")); }
         p.yields += 1;
         world::set_velocity(m, veh, Vector3::new(0.0, 0.0, 0.0));
         p.doing = why;
         return;
     }
-    if error > snap_at {
-        p.snaps += 1;
-        p.window.snapped();
-        crate::stats::event(format!(
-            "ev=snap err_m={:.1} speed={:.0} riding={} rtt_ms={:.0}",
-            error,
-            s.speed,
-            u8::from(game::player_ped(m).and_then(|me| world::vehicle_of(m, me)) == Some(veh)),
-            p.last_rtt_ms
-        ));
-        world::set_coords(m, veh, target);
-        world::set_heading(m, veh, s.heading);
-        p.doing = "vehicle put in place";
-        return;
-    }
-    if !occupied && stuck && s.speed > 5.0 && error > 3.0 && p.freed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
-        p.freed_at = Some(Instant::now());
-        p.still_since = None;
-        crate::stats::event(format!(
-            "ev=freed err_m={:.1} speed={:.0} riding={} rtt_ms={:.0}",
-            error,
-            s.speed,
-            u8::from(game::player_ped(m).and_then(|me| world::vehicle_of(m, me)) == Some(veh)),
-            p.last_rtt_ms
-        ));
-        world::set_coords(m, veh, target);
-        world::set_heading(m, veh, s.heading);
-        p.doing = "vehicle freed";
-        return;
+    if !protect && vehicle_recovery_due(error, s.speed, still_for,
+        p.freed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))) {
+        p.freed_at = Some(now);
+        let clear = !someone_at(m, target, 4.0, driver)
+            && world::closest_vehicle_read(m, target, 4.0, 0) == Some(None);
+        if clear {
+            p.snaps += 1;
+            p.window.snapped();
+            p.still_since = None;
+            crate::stats::event(format!("ev=vehicle_recover err_m={error:.1} rtt_ms={:.0}", p.last_rtt_ms));
+            world::set_coords(m, veh, target);
+            world::set_heading(m, veh, s.heading);
+            p.doing = "stationary vehicle recovered";
+            return;
+        }
     }
     // The front wheels as the path turns: pushed along, nothing else moves
     // them, and they stayed at whatever angle they had.
@@ -2085,7 +2412,7 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState) {
     // sender's (a jump, a roll-over): the whole rotation is put then.
     let wrap = |d: f32| ((d + 540.0) % 360.0) - 180.0;
     match world::rotation(m, veh) {
-        Some(r) if wrap(s.pitch - r.x).abs() > 15.0 || wrap(s.roll - r.y).abs() > 15.0 => {
+        Some(r) if !protect && (wrap(s.pitch - r.x).abs() > 15.0 || wrap(s.roll - r.y).abs() > 15.0) => {
             world::set_rotation(m, veh, Vector3::new(
                 r.x + vehicle_turn(wrap(s.pitch - r.x), dt),
                 r.y + vehicle_turn(wrap(s.roll - r.y), dt),
@@ -2100,7 +2427,10 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState) {
                 if turn.abs() > if parked { 2.0 } else if moving_fast { HEADING_DEAD_BAND } else { 0.4 } {
                     // Turned with its pitch and roll kept, so it stays as it
                     // lies on the road.
-                    let next = (h + vehicle_turn(turn, dt) + 360.0) % 360.0;
+                    let yaw = vehicle_turn(turn, dt);
+                    let cap = 40.0 * dt.clamp(0.0, 0.10);
+                    let delta = if protect { yaw.clamp(-cap, cap) } else { yaw };
+                    let next = (h + delta + 360.0) % 360.0;
                     match world::rotation(m, veh) {
                         Some(r) => world::set_rotation(m, veh, Vector3::new(r.x, r.y, next)),
                         None => {
@@ -2151,6 +2481,18 @@ pub fn flight(m: &Mod, view: &View, me: Option<Vector3>) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The current confirmed replica, not an NPC or a pending spawn.
+pub(crate) fn appearance_replica(m: &Mod, id: u32) -> Option<Guid> {
+    let (g, expected) = {
+        let p = puppets();
+        let Slot::Have { guid, model } = p.by_player.get(&id)?.ped else { return None; };
+        (guid, model)
+    };
+    (world::existence(m, g) == Some(true)
+        && world::model_of(m, g) == Some(expected)
+        && game::player_ped(m) != Some(g)).then_some(g)
 }
 
 pub fn report(view: &View) -> String {
@@ -2373,11 +2715,62 @@ mod tests {
     }
 
     #[test]
+    fn cabin_bias_does_not_jump_when_correction_reverses() {
+        let before = (5.0_f32, 0.0_f32);
+        let after = cabin_correction(before, (-5.0, 4.0), 1.0 / 60.0);
+        assert!((after.0 - before.0).hypot(after.1 - before.1) <= 7.0 / 60.0 + 0.001);
+        assert!(after.0 > 4.8 && after.1 > 0.0);
+    }
+
+    #[test]
+    fn jitter_budget_caps_high_ping_without_delaying_stable_low_ping() {
+        let now = Instant::now();
+        let mut timing = None;
+        assert_eq!(steady_lead(&mut timing, Duration::from_millis(180), now), Duration::from_millis(180));
+        assert_eq!(steady_lead(&mut timing, Duration::from_millis(40), now + Duration::from_millis(16)), Duration::from_millis(176));
+        let base = Instant::now();
+        let history = |jitter: u64| -> VecDeque<_> {
+            (0..12).map(|i| {
+                let time = i * 50;
+                let delay = 300 + u64::from(time) + if i % 2 == 0 { jitter } else { 0 };
+                (PlayerState { time, ..PlayerState::default() }, base + Duration::from_millis(delay))
+            }).collect()
+        };
+        let high = Some(Duration::from_millis(620));
+        let low = Some(Duration::from_millis(40));
+        assert_eq!(motion_lead(low, true, &history(0)), Duration::from_millis(20));
+        assert_eq!(motion_lead(high, true, &history(0)), Duration::from_millis(185));
+        assert!(motion_lead(high, true, &history(70)) <= Duration::from_millis(81));
+        assert!(motion_lead(high, false, &history(70)) <= Duration::from_millis(40));
+    }
+
+    #[test]
+    fn interpolation_holds_ped_vehicle_and_seat_discontinuities() {
+        let t = Instant::now();
+        let a = PlayerState { time: 100, pos: [1.0, 0.0, 2.0], model: 9, ..PlayerState::default() };
+        let old_car = PlayerState { vehicle: 88, seat: 0, ..a };
+        let car = PlayerState { time: 150, pos: [40.0, 0.0, 6.0], model: 9, vehicle: 88, seat: -1,
+            flags: flags::DRIVER | flags::IN_VEHICLE, ..PlayerState::default() };
+        let now = t + Duration::from_millis(50);
+        for first in [a, old_car] {
+            let samples = VecDeque::from([(first, t), (car, now)]);
+            let between = sample_at(&samples, now, Duration::from_millis(75), 0.0).unwrap();
+            assert_eq!((between.pos, between.vehicle, between.seat), (first.pos, first.vehicle, first.seat));
+            let after = sample_at(&samples, now, Duration::from_millis(101), 0.0).unwrap();
+            assert_eq!((after.pos, after.vehicle, after.seat), (car.pos, car.vehicle, car.seat));
+        }
+    }
+
+    #[test]
     fn vehicle_motion_correction_is_bounded_and_points_at_target() {
         let (x, y) = vehicle_correction(6.0, 8.0, 2.0, 10.0);
         assert!((x.hypot(y) - 4.5).abs() < 0.001 && (x / y - 0.75).abs() < 0.001);
         assert_eq!(vehicle_correction(0.5, -0.5, 2.0, 25.0), (1.0, -1.0));
-        assert!(vehicle_snap_range(20.0, true) > vehicle_snap_range(20.0, false));
+        assert!(!vehicle_recovery_due(18.1, 23.0, Duration::from_secs(1), true));
+        assert!(!vehicle_recovery_due(50.0, 10.0, Duration::from_secs(2), true));
+        assert!(!vehicle_recovery_due(50.0, 0.0, Duration::from_secs(2), false));
+        assert!(vehicle_recovery_due(50.0, 0.0, Duration::from_secs(2), true));
+        assert!(VehicleKey::Manual(1).bind_window() > VehicleKey::Shared(1).bind_window());
     }
 
     #[test]

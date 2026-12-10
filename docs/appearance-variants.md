@@ -25,3 +25,22 @@ The inventory dressing descriptor actually uses the hash of "base" when no varia
 This path is independent of the index-zero clone descriptor above. The wearing query at RVA 0x3EA03D0 checks two separate tables. In the second, 0x8746B0 iterates active records in blocks of three, with 40 bytes per slot, matching the item hash at record+0x50. The title's own two-key availability check at 0x105C3C0 takes (ped, item, optional secondary key); it compares that secondary key at record+0x3C. The first wearing branch at 0x3997FC0 uses another layout and is not evidence that +0x3C applies to it.
 
 The constructor at 0x1A67930 takes (out, item, context, secondary key). For supported items, supplying zero substitutes JOAAT("base") = 0x44E21C90. The catalog validator at 0x3E47940 checks the secondary key against this item's 0xB8-stride named definitions, following catalog parents. The wearing worker derives context from the current ped model metadata via 0x2799490 (returns 0 or 1). Capturing the active record key AND validating it against this model/item catalog allows value-only replication; no stand-in palette, local pointer, packed flag or opaque record is replicated. Equality here means item/key readback, not pixel equality or coverage of all hair/texture palettes. Verify both screens and both directions for each affected model.
+## Named model presets and confirmed worn items (build 82)
+
+The tested CREATE_PED wrapper and the clone worker put the appearance selector in the same spawn request field. When the actual owner uses a named, non-indexed type-4 preset, the sender checks it against that owner's model catalog. The receiver regenerates the selector through its own model catalog, then passes the value in the native's inline selector slots. No pointer or remote descriptor is serialized. Unsupported or unreadable types stay on the engine's normal path instead of being treated as a different named outfit.
+
+The inventory can be empty even on a dressed ped. Confirmed rendered clothing records are now considered alongside equipped inventory, but membership still requires the game's wearing check. Buying or carrying a piece alone does not qualify it. Test presets and equipped purchases separately on two clients; the binary and loopback checks do not establish visual equality.
+
+
+## Confirmed unequip with an unavailable inventory (build 84)
+
+The owner checks the exact formerly advertised item in both game appearance tables. An unreadable ped, wrong model, unavailable catalog entry or incomplete table is unknown, not absent. Two successive missing observations on the same character confirm removal. The existing reconciler removes previously managed items from the remote replica. This does not infer what should happen to an untracked decoration supplied by the model's base appearance.
+
+For a live regression, stay on the same model and equip glasses. Once both clients can see them, remove them and check the observer without respawning. Then re-equip them, and separately try a fresh observer join while the owner is not wearing them. The latter checks for untracked model defaults and is not covered by the confirmed-unequip fix.
+
+
+## Ordinary wardrobe items without a named variant (build 86)
+
+The renderer can confirm that an ordinary item is worn without exposing a portable named colour. Membership is sent independently; an unknown colour is not reported as the owner's base variant. An unapplied item can use the receiver's locally validated base variant in the correct model context. Group-parent records are not sent as ordinary wearables, and an untracked model-default garment is not removed solely because it is absent from inventory.
+
+To compare mismatches, use F8 `outfit` on the owner and `outfit <id>` on the observer while the player is nearby. This reads inventory, ordinary rendered items, and two candidate hair properties separately. If the visual hair colour differs, compare while keeping model and cut fixed and varying dye alone. The hair properties are read-only; a matching key does not establish matching rendered dye.

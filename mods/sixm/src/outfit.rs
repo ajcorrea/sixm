@@ -81,6 +81,38 @@ fn base() -> Option<usize> {
     })
 }
 
+/// The same locally catalogued, type-four preset constructor used during
+/// CREATE_PED default resolution. Only a model and preset *key* arrive over
+/// the network. The title regenerates every other byte locally.
+pub(crate) fn spawn_preset_descriptor(model:u64, preset:u32) -> Option<[u32;3]> {
+    if model == 0 || preset == 0 { return None; }
+    let b = base()?;
+    const LOOKUP: usize = 0x0BF810;
+    const BUILD: usize = 0x27946F0;
+    if read::<[u8;8]>(b+LOOKUP)? != [0x56,0x57,0x55,0x53,0x48,0x85,0xc9,0x74]
+        || read::<[u8;8]>(b+BUILD)? != [0x56,0x48,0x83,0xec,0x20,0x48,0x89,0xce] { return None; }
+    // Same lock as CREATE_PED wrapper +4BC8D12. Keep the model lookup and
+    // constructor inside one lock lifetime. Everything passed out is by value.
+    unsafe {
+        let lock:extern "system" fn(usize)=std::mem::transmute(b+LOCK);
+        let unlock:extern "system" fn(usize)=std::mem::transmute(b+UNLOCK);
+        let lookup:extern "system" fn(u64,usize,u32)->usize=std::mem::transmute(b+LOOKUP);
+        let build:extern "system" fn(*mut u32,u64,u32)->usize=std::mem::transmute(b+BUILD);
+        lock(b+NATIVE_LOCK);
+        let out = (||{
+            let info=lookup(model,0,0);
+            if info==0 || read::<u8>(info.checked_add(0x99)?)? & 7 != 6 {return None;}
+            let local_model=read::<u64>(info.checked_add(0x60)?)?;
+            if local_model!=model {return None;}
+            let mut d=[0u32;3];
+            build(d.as_mut_ptr(),local_model,preset);
+            (d[0]==preset && d[2]&0xf==4 && d[2]&0x100==0).then_some(d)
+        })();
+        unlock(b+NATIVE_LOCK);
+        out
+    }
+}
+
 /// Calls `title+rva` under the native lock.
 ///
 /// # Safety
@@ -234,8 +266,14 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
                 }
             }
             Some(false) => {
+                // No portable colour key does not imply context zero. Resolve
+                // the normal base key in this replica's model context; do not
+                // advertise this fallback as an exact match to the owner.
+                const BASE_VARIANT: u32 = 0x44e2_1c90;
                 let keyed = wanted.and_then(|v| variant_context(ped,item,v).map(|ctx|(ctx,v)));
-                if put_on(base, object, item, keyed) { put += 1; if keyed.is_some() {variant_put += 1;} } else { rejected += 1; }
+                let context_default = (keyed.is_none() && crate::world::model_of(m,ped)==Some(model))
+                    .then(|| variant_context(ped,item,BASE_VARIANT)).flatten().map(|ctx|(ctx,BASE_VARIANT));
+                if put_on(base, object, item, keyed.or(context_default)) { put += 1; if keyed.is_some() {variant_put += 1;} } else { rejected += 1; }
             }
             None => { unknown += 1; continue; }
         }
@@ -321,8 +359,11 @@ fn check_due(now: Instant, ready: Option<Instant>, same: bool, checked: Option<I
 struct Capture {
     last: Option<Vec<u32>>,
     keys: Vec<(u32,u32)>,
+    preset: Option<u32>,
     model: Option<u64>,
     empty_seen: bool,
+    off_evidence: Vec<u32>,
+    sampled_ped: Option<Guid>,
 }
 
 impl Capture {
@@ -334,6 +375,8 @@ impl Capture {
             // before sending the next authoritative outfit (even if identical).
             self.last = None;
             self.keys.clear();
+            self.off_evidence.clear();
+            self.preset=None;
             self.empty_seen = false;
             return false;
         }
@@ -363,7 +406,7 @@ impl LookEpoch {
 }
 
 /// Our player's clothes, to send when they change.
-static SENT: Mutex<(Option<Instant>, Capture)> = Mutex::new((None, Capture { last: None, keys: Vec::new(), model: None, empty_seen: false }));
+static SENT: Mutex<(Option<Instant>, Capture)> = Mutex::new((None, Capture { last: None, keys: Vec::new(), preset:None, model: None, empty_seen: false, off_evidence: Vec::new(), sampled_ped: None }));
 
 pub fn reset() {
     *SENT.lock().unwrap_or_else(|e| e.into_inner()) = (None, Capture::default());
@@ -389,37 +432,140 @@ impl Capture {
     }
 }
 
+/// Only a positive native "not worn" for the exact previously advertised ID
+/// can revoke it. Two consecutive samples protect transient stream-out. This
+/// also works without an inventory when the renderer reported zero accessories.
+fn merge_sources(inv:Option<Vec<u32>>, render:Option<&[u32]>, last:Option<&[u32]>,
+    prior_off:&[u32], mut wearing_now: impl FnMut(u32)->Option<bool>)
+    -> (Option<Vec<u32>>,Vec<u32>) {
+    let previous=last.unwrap_or_default();
+    if inv.is_none() && (render.is_none() || (previous.is_empty() && render.is_some_and(|r|r.is_empty()))) {
+        return (None,Vec::new());
+    }
+    let mut items=inv.unwrap_or_default();
+    if let Some(ids)=render { items.extend_from_slice(ids); }
+    let mut off=Vec::new();
+    for &old in previous {
+        if items.contains(&old) {continue;}
+        match wearing_now(old) {
+            Some(false) => {
+                off.push(old);
+                if !prior_off.contains(&old) {items.push(old);}
+            }
+            _ => items.push(old),
+        }
+    }
+    items.sort_unstable(); items.dedup();
+    if items.len()>MOST {return (None,Vec::new());}
+    (Some(items),off)
+}
+
+fn confirmed_render(records: Vec<(u32,Option<u32>)>, mut wearing_now: impl FnMut(u32)->Option<bool>)
+    -> Option<(Vec<u32>,Vec<(u32,u32)>)> {
+    let mut members = Vec::with_capacity(records.len());
+    let mut variants = Vec::with_capacity(records.len());
+    for (id, key) in records {
+        if !wearing_now(id)? { continue; }
+        members.push(id);
+        if let Some(key) = key { variants.push((id,key)); }
+    }
+    Some((members,variants))
+}
+
+
 pub fn changed(m: &Mod) -> Option<(Vec<u32>,Option<larp_net::proto::LookVariants>)> {
     let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
     if sent.0.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) { return None; }
     sent.0 = Some(Instant::now());
-    let ped = game::player_ped(m)?;
-    let model = crate::world::model_of(m, ped)?;
-    if !sent.1.model_ready(model) { return None; }
-    let sample = worn(m,ped);
-    let variants = sample.as_deref().and_then(|items| active_variants(ped,items));
+    let Some((ped,model))=game::player_ped(m).and_then(|p|crate::world::model_of(m,p).map(|md|(p,md))) else {
+        sent.1.off_evidence.clear(); sent.1.sampled_ped=None; return None;
+    };
+    if !sent.1.model_ready(model) { sent.1.off_evidence.clear(); sent.1.sampled_ped=None; return None; }
+    let inv = worn(m,ped);
+    // Visible membership and exact colour are separate observations. Read
+    // both from one bounded locked pass so they refer to the same records.
+    let captured = variants::ordinary_records(ped,None)
+        .and_then(|records| confirmed_render(records, |item| wearing(m,ped,item)));
+    let prior_off = if sent.1.sampled_ped==Some(ped) { &sent.1.off_evidence[..] } else { &[] };
+    let (sample,off)=merge_sources(inv,captured.as_ref().map(|(ids,_)| ids.as_slice()),sent.1.last.as_deref(),prior_off,|id| variants::checked_wearing(ped,model,id));
+    let variants = captured.map(|(_,pairs)| pairs);
+    let preset_read = variants::active_preset(ped);
     // Discard transition samples instead of pairing one rig's keys with another.
-    if game::player_ped(m) != Some(ped) || crate::world::model_of(m,ped) != Some(model) { return None; }
-    let (items,pairs) = sent.1.sampled(sample,variants)?;
-    crate::stats::event(format!("ev=outfit_read items={} variants={} model={model:x} build_ok=1", items.len(),pairs.len()));
-    Some((items,(!pairs.is_empty()).then_some(larp_net::proto::LookVariants { model, pairs })))
+    if game::player_ped(m) != Some(ped) || crate::world::model_of(m,ped) != Some(model) {
+        sent.1.off_evidence.clear(); sent.1.sampled_ped=None; return None;
+    }
+    sent.1.off_evidence=off;
+    sent.1.sampled_ped=Some(ped);
+    let previous=sent.1.preset;
+    if let Some(current)=preset_read { sent.1.preset=current; }
+    let preset=sent.1.preset;
+    let (items,pairs)=sent.1.sampled(sample,variants).or_else(|| {
+        (preset!=previous).then(|| (sent.1.last.clone().unwrap_or_default(),sent.1.keys.clone()))
+    })?;
+    crate::stats::event(format!("ev=outfit_read items={} variants={} preset={:08x} model={model:x} build_ok=1", items.len(),pairs.len(),preset.unwrap_or(0)));
+    Some((items,(!pairs.is_empty() || preset.is_some()).then_some(larp_net::proto::LookVariants { model, pairs, preset })))
 }
 
-/// `mod sixm outfit`.
-pub fn report(m: &Mod) -> String {
+/// `mod sixm outfit [player id]` takes a read-only snapshot, not a restyle.
+pub fn report(m: &Mod, id: Option<u32>) -> String {
     if base().is_none() {
-        return "clothes are not synced on this build of the game".into();
+        return "appearance cannot be read on this game build".into();
     }
-    let list = |items: Vec<u32>| items.iter().map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(" ");
-    game::player_ped(m).map_or("no player".into(), |p| match worn(m, p) {
-        Some(items) => format!("you wear: {}", list(items)),
-        None => "wardrobe unavailable; preserving last known outfit".into(),
-    })
+    let p = match id {
+        Some(id) => crate::puppets::appearance_replica(m, id),
+        None => game::player_ped(m),
+    };
+    let Some(p) = p else { return "player character is not loaded here".into(); };
+    let show_key = |key: Option<u32>| key.map_or_else(|| "absent".to_owned(), |v| format!("{v:08x}"));
+    let hair = match variants::hair::hair_keys(p) {
+        Some(k) => format!("primary={} fallback={} chosen={}", show_key(k.primary), show_key(k.fallback), show_key(k.effective())),
+        None => "unavailable".into(),
+    };
+    let items = worn(m, p).map_or_else(|| "unavailable".to_owned(), |ids| {
+        if ids.is_empty() { return "none".into(); }
+        ids.iter().map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(" ")
+    });
+    let model = crate::world::model_of(m, p).map_or_else(|| "unknown".to_owned(), |v| format!("{v:016x}"));
+    let who = id.map_or_else(|| "owner".to_owned(), |n| format!("replica#{n}"));
+    let rendered = variants::ordinary_render_items(p).map_or_else(|| "unavailable".to_owned(), |ids| {
+        if ids.is_empty() { return "none".into(); }
+        ids.iter().map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(" ")
+    });
+    format!("{who} model={model}; hair {hair}; inventory {items}; rendered wearables {rendered}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spawned_models_can_wear_garments_without_inventory_entries() {
+        let visible=[7,8];
+        assert_eq!(merge_sources(Some(vec![]),Some(&visible),None,&[],|_|None).0,Some(vec![7,8]));
+        assert_eq!(merge_sources(None,Some(&visible),Some(&[10]),&[],|_|None).0,Some(vec![7,8,10]));
+        assert_eq!(merge_sources(Some(vec![8]),None,Some(&[10]),&[],|_|None).0,Some(vec![8,10]));
+        assert_eq!(merge_sources(None,None,Some(&[10]),&[10],|_|Some(false)),(None,vec![]));
+        assert_eq!(merge_sources(Some((1..=32).collect()),Some(&[100]),None,&[],|_|None).0,None);
+    }
+    #[test]
+    fn visible_equipment_survives_an_unknown_named_variant() {
+        let records = vec![(7,None),(8,Some(4)),(9,Some(3))];
+        let (ids, pairs) = confirmed_render(records, |id|Some(id!=9)).unwrap();
+        assert_eq!(ids,vec![7,8]);
+        let mut c=Capture::default();
+        assert_eq!(c.sampled(Some(ids), Some(pairs)), Some((vec![7,8],vec![(8,4)])));
+        assert!(confirmed_render(vec![(7,None)], |_|None).is_none());
+    }
+    #[test]
+    fn last_render_only_accessory_can_be_removed_without_stripping_unknown_items() {
+        let previous=Some(&[7,9][..]);
+        let (first,off)=merge_sources(None,Some(&[]),previous,&[],|id|(id==7).then_some(false));
+        assert_eq!((first,off.as_slice()),(Some(vec![7,9]),&[7][..]));
+        let (second,_)=merge_sources(None,Some(&[]),previous,&off,|id|(id==7).then_some(false));
+        assert_eq!(second,Some(vec![9]));
+        assert_eq!(merge_sources(None,Some(&[]),Some(&[7]),&off,|_|Some(false)).0,Some(vec![]));
+        assert_eq!(merge_sources(None,Some(&[]),previous,&off,|_|None),(Some(vec![7,9]),vec![]));
+        assert_eq!(merge_sources(None,Some(&[7]),Some(&[7]),&off,|_|panic!()),(Some(vec![7]),vec![]));
+    }
     #[test]
     fn repeated_readback_mismatch_does_not_requeue_forever() {
         let mut budget = Vec::new();

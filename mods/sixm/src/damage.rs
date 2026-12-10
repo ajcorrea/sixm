@@ -1,5 +1,5 @@
 //! Car damage, the same in every game: body health, broken windows and
-//! doors, and the explosion.
+//! doors, and the owner's wreck state.
 //!
 //! Whoever sends a car's state (its driver, or the owner of a shared car)
 //! puts the damage in [`PlayerState::aim`], which a car's state has no other
@@ -122,6 +122,15 @@ pub fn of(m: &Mod, car: Guid) -> [f32; 3] {
     Damage { body, parts: p }.pack()
 }
 
+pub fn wrecked(s: &PlayerState) -> bool {
+    Damage::unpack(s).is_some_and(|d| d.parts & EXPLODED != 0)
+}
+
+fn replica_body(d: Damage) -> f32 {
+    // Do not propagate a lethal body value onto a local physics replica.
+    if d.parts & EXPLODED != 0 { 0.35 } else { d.body.max(0.35) }
+}
+
 /// Brings our copy `car` to the damage in its sender's state `s`.
 pub fn follow(m: &Mod, car: Guid, s: &PlayerState) {
     let Some(d) = Damage::unpack(s) else { return };
@@ -148,14 +157,11 @@ pub fn follow(m: &Mod, car: Guid, s: &PlayerState) {
         }
         m.call(n::SET_VEHICLE_CAN_BREAK, &Args::new().guid(car).bool(false));
     }
-    if d.parts & EXPLODED != 0 {
-        if !exploded(m, car) {
-            // With the blast, so it is seen and heard here too.
-            m.call(n::EXPLODE_VEHICLE, &Args::new().guid(car).int(1).bool(false).guid(Guid::NONE));
-            m.log(&format!("damage: {car} exploded, as its owner's did"));
-        }
-    } else {
-        set_body(m, car, d.body);
+    // Show the damaged wreck without generating a second physics blast on
+    // this client. Replica replacements can see the same terminal snapshot.
+    set_body(m, car, replica_body(d));
+    if d.parts & EXPLODED != 0 && broken & EXPLODED == 0 {
+        crate::stats::event("ev=replica_wreck_no_blast".to_owned());
     }
     let read = body(m, car);
     with(|c| {
@@ -180,7 +186,7 @@ pub fn taken(m: &Mod, car: Guid) -> Option<i32> {
     let me = game::player_ped(m)?;
     let ours = world::damaged_by(m, car, me) || world::vehicle_of(m, me).is_some_and(|v| world::damaged_by(m, car, v));
     world::clear_damage(m, car);
-    set_body(m, car, wanted.body);
+    set_body(m, car, replica_body(wanted));
     ours.then(|| (lost * WHOLE).round() as i32)
 }
 
@@ -194,6 +200,17 @@ pub fn hurt(m: &Mod, car: Guid, damage: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_replica_snapshots_never_write_lethal_body_health() {
+        let d = Damage { body: 0.0, parts: EXPLODED };
+        assert_eq!(replica_body(d), 0.35);
+        assert_eq!(replica_body(Damage { parts: 0, ..d }), 0.35);
+        assert_eq!(replica_body(Damage { body: 0.7, parts: 0 }), 0.7);
+        let state = PlayerState { aim: d.pack(), ..PlayerState::default() };
+        assert!(wrecked(&state));
+        assert!(!wrecked(&PlayerState::default()));
+    }
 
     #[test]
     fn damage_rides_in_a_cars_state() {

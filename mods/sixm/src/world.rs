@@ -94,21 +94,41 @@ const ID_BOX: u64 = 0x8000_0004;
 /// larp calls it answering as a script whose class may own entities (the
 /// story's): as a plain script the request is refused.
 pub fn request_ped(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -> bool {
-    let args = Args::new()
-        .u64(model)
-        .vector(at)
-        .float(heading_degrees.to_radians())
-        .bool(false)
-        .bool(false)
-        .bool(true)
-        .u64(0)
-        .u64(0)
-        .u64(0)
-        .u64(0)
-        .u64(0)
-        .u64(0)
-        .u64(ID_BOX);
-    crate::spawn_trace::trace(m, crate::spawn_trace::Operation::Ped, || m.call(n::CREATE_PED, &args).is_some())
+    request_ped_with_preset(m, model, at, heading_degrees, None).0
+}
+
+/// Slots eight and nine contain the script ABI's
+/// inline 12-byte spawn selector, not a pointer or a third position vector.
+fn ped_args(model:u64,at:Vector3,heading_degrees:f32,d:[u32;3]) -> Args {
+    let first=u64::from(d[0]) | (u64::from(d[1]) << 32);
+    Args::new().u64(model).vector(at).float(heading_degrees.to_radians())
+        .bool(false).bool(false).bool(true).u64(0)
+        .u64(first).u64(u64::from(d[2])).u64(0).u64(0).u64(0).u64(ID_BOX)
+}
+
+pub(crate) fn request_ped_with_preset(m:&Mod, model:u64, at:Vector3, heading_degrees:f32, key:Option<u32>) -> (bool,Option<u32>) {
+    let descriptor=key.and_then(|k|crate::outfit::spawn_preset_descriptor(model,k));
+    let actual=key.filter(|_|descriptor.is_some());
+    let args=ped_args(model,at,heading_degrees,descriptor.unwrap_or([0;3]));
+    let queued=crate::spawn_trace::trace(m,crate::spawn_trace::Operation::Ped,||m.call(n::CREATE_PED,&args).is_some());
+    if let Some(k)=key { crate::stats::event(format!("ev=replica_spawn_preset model={model:016x} preset={k:08x} accepted={} submitted={queued}",actual.is_some())); }
+    (queued,actual.filter(|_|queued))
+}
+
+#[cfg(test)]
+mod spawn_preset_tests {
+    use super::*;
+    #[test]
+    fn inline_descriptor_writes_only_slots_eight_and_nine_and_preserves_id_box() {
+        let at=Vector3::new(1.0,2.0,3.0);
+        let plain=ped_args(5,at,90.0,[0;3]);
+        let named=ped_args(5,at,90.0,[0x12345678,0xaabbccdd,0xff030004]);
+        let a=plain.slots(); let b=named.slots();
+        assert_eq!(b.len(),14);
+        assert_eq!(&a[..8],&b[..8]);
+        assert_eq!(&a[10..],&b[10..]);
+        assert_eq!((b[8],b[9],b[13]),(0xaabbccdd12345678,0xff030004,ID_BOX));
+    }
 }
 
 /// `CLONE_PED(ped, register, p2, p3, 0, 0)`: a copy of `ped` (look and all)
@@ -168,8 +188,13 @@ pub fn set_door(m: &Mod, vehicle: Guid, door: u8, open: bool) {
 
 /// `GET_CLOSEST_VEHICLE(pos, radius, model, flags)`.
 pub fn closest_vehicle(m: &Mod, at: Vector3, radius: f32, model: u64) -> Option<Guid> {
+    closest_vehicle_read(m, at, radius, model).flatten()
+}
+
+/// A failed vehicle query is not proof the area is clear.
+pub fn closest_vehicle_read(m: &Mod, at: Vector3, radius: f32, model: u64) -> Option<Option<Guid>> {
     let g = m.call(n::GET_CLOSEST_VEHICLE, &Args::new().vector(at).float(radius).u64(model).int(70))?.guid();
-    g.is_some().then_some(g)
+    return Some(g.is_some().then_some(g));
 }
 
 pub fn set_coords(m: &Mod, entity: Guid, to: Vector3) -> Option<()> {
@@ -753,12 +778,21 @@ pub fn set_weather(m: &Mod, hash: u32) {
 
 /// No ambient people or traffic this frame.
 pub fn no_ambient_this_frame(m: &Mod) {
-    let zero = Args::new().float(0.0);
-    m.call(n::_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME, &zero);
-    m.call(n::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, &zero);
-    m.call(n::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &zero);
-    m.call(n::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &zero);
-    m.call(n::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &zero);
+    ambient_ped_density(m, 0.0);
+    ambient_traffic_density(m, 0.0);
+}
+
+pub(crate) fn ambient_ped_density(m: &Mod, value: f32) {
+    let args = Args::new().float(value);
+    m.call(n::_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME, &args);
+    m.call(n::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, &args);
+}
+
+pub(crate) fn ambient_traffic_density(m: &Mod, value: f32) {
+    let args = Args::new().float(value);
+    m.call(n::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &args);
+    m.call(n::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &args);
+    m.call(n::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &args);
 }
 
 #[path = "ped_task_gate.rs"]
