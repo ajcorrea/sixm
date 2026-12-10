@@ -4,7 +4,7 @@ name: linux server
 
 on:
   push:
-    branches: [main, master, linux-server]
+    branches: [main, master, linux-server, "linux-server-*", "radhan-*"]
   pull_request:
   release:
     types: [published]

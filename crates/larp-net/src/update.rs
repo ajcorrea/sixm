@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::identity::verify;
 
 /// Where the latest release's files are.
-pub const FROM: &str = "https://github.com/traidy2222/sixm/releases/latest/download";
+pub const FROM: &str = "https://github.com/ajcorrea/sixm/releases/latest/download";
 /// The largest files read.
 const MOST_DLL: u64 = 64 << 20;
 const MOST_TEXT: u64 = 4096;
