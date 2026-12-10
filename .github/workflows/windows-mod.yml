@@ -1,5 +1,4 @@
-# Builds the mod (sixm.dll) on Windows. A published release, or a pushed tag
-# `p*-radhan.*` (which makes the release, as the latest), gets it signed for
+# Builds the mod (sixm.dll) on Windows. A published release gets it signed for
 # the mod's self-update: sixm.dll, update.json, update.sig and a .sha256.
 # The signing key is the SIXM_RELEASE_KEY secret (its PKCS#8 bytes, base64);
 # its public half is KEY in mods/sixm/src/update.rs.
@@ -7,8 +6,7 @@ name: windows mod
 
 on:
   push:
-    branches: [main, master, linux-server]
-    tags: ['p*-radhan.*']
+    branches: [main, master, linux-server, "radhan-*"]
   pull_request:
   release:
     types: [published]
@@ -21,7 +19,7 @@ jobs:
   build:
     runs-on: windows-2022
     env:
-      PUBLISH: ${{ github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
+      PUBLISH: ${{ github.event_name == 'release' }}
       TAG: ${{ github.event.release.tag_name || github.ref_name }}
     defaults:
       run:

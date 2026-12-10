@@ -4,7 +4,7 @@ name: linux server
 
 on:
   push:
-    branches: [main, master, linux-server]
+    branches: [main, master, linux-server, "linux-server-*", "radhan-*"]
   pull_request:
   release:
     types: [published]
@@ -39,9 +39,9 @@ jobs:
       - run: docker build -t sixm-server .
       # The image fills /data, starts, and stops cleanly on SIGTERM.
       - run: |
-          docker run -d --name t -p 30120:30120/udp sixm-server
+          docker run -d --name sixm-test -p 30120:30120/udp sixm-server
           sleep 3
-          docker stop t
-          docker logs t | tee log.txt
+          docker stop sixm-test
+          docker logs sixm-test | tee log.txt
           grep -q "sixm-server on 0.0.0.0:30120" log.txt
           grep -q "stopping;" log.txt
