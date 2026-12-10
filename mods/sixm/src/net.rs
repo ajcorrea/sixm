@@ -53,6 +53,7 @@ fn net() -> std::sync::MutexGuard<'static, Net> {
 static DELIVERY: std::sync::LazyLock<Mutex<crate::crash_receipt::Delivery>> = std::sync::LazyLock::new(Default::default);
 
 const SEND_EVERY: Duration = Duration::from_millis(50);
+static PASSENGER_SEAT: std::sync::LazyLock<Mutex<crate::ride::SeatMemory>> = std::sync::LazyLock::new(Default::default);
 /// A shot seen on some tick since the last state went: states go less often
 /// than ticks, and the game says "shooting" only on the shot's own frame.
 static SHOT: AtomicBool = AtomicBool::new(false);
@@ -176,6 +177,7 @@ pub fn fatal_scope() -> Option<String> {
 }
 
 pub fn disconnect() -> bool {
+    *PASSENGER_SEAT.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     let c = {
         let mut n = net();
         n.server = None;
@@ -196,11 +198,12 @@ pub fn disconnect() -> bool {
 /// motion when in one.
 fn player_state(m: &Mod, time: u32) -> Option<PlayerState> {
     let player = game::player_ped(m)?;
-    let health = game::health(m, player).unwrap_or(0).clamp(-32768, 32767) as i16;
+    let dead = combat::dead();
+    // An unreadable health native is not a report of zero health.
+    let health = if dead { 0 } else { game::health(m, player)?.clamp(1, i32::from(i16::MAX)) as i16 };
     let model = world::model_of(m, player).unwrap_or(0);
     let weapon = world::weapon(m, player);
     let mut s = PlayerState { time, health, model, weapon, ..PlayerState::default() };
-    let dead = combat::dead();
     match world::vehicle_of(m, player) {
         Some(v) => {
             let at = game::coords(m, v)?;
@@ -211,7 +214,9 @@ fn player_state(m: &Mod, time: u32) -> Option<PlayerState> {
             s.velocity = [vel.x, vel.y, vel.z];
             s.vehicle = world::model_of(m, v).unwrap_or(0);
             s.flags = flags::IN_VEHICLE;
-            s.seat = world::seat_of(m, player, v).unwrap_or(-1);
+            // A transient seat lookup miss during boarding is not proof of driver authority.
+            let seat = world::seat_of(m, player, v);
+            s.seat = PASSENGER_SEAT.lock().unwrap_or_else(|e| e.into_inner()).sample(player, v, seat, Instant::now())?;
             if s.seat == -1 {
                 s.flags |= flags::DRIVER;
                 s.doors = world::open_doors(m, v);
@@ -226,6 +231,7 @@ fn player_state(m: &Mod, time: u32) -> Option<PlayerState> {
             }
         }
         None => {
+            *PASSENGER_SEAT.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
             let at = game::coords(m, player)?;
             s.pos = [at.x, at.y, at.z];
             s.heading = world::heading(m, player)?;
@@ -364,15 +370,19 @@ fn loopback(m: &Mod, mut view: larp_net::View) -> larp_net::View {
         // Our own clothes, read every few seconds: the copy is dressed in them,
         // to see the dressing work (`ev=outfit_dressed`) without a second player.
         {
-            static WORN: Mutex<(Option<Instant>, Vec<u32>)> = Mutex::new((None, Vec::new()));
+            static WORN: Mutex<(Option<Instant>, Option<Vec<u32>>)> = Mutex::new((None, None));
             let mut w = WORN.lock().unwrap_or_else(|e| e.into_inner());
             if w.0.is_none_or(|at| at.elapsed() > Duration::from_secs(3))
                 && let Some(me) = game::player_ped(m)
             {
-                *w = (Some(Instant::now()), crate::outfit::worn(m, me));
+                w.0 = Some(Instant::now());
+                if let Some(items) = crate::outfit::worn(m, me) { w.1 = Some(items); }
             }
             let fake = FAKE_LOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            view.looks.insert(99, fake.unwrap_or_else(|| w.1.clone()));
+            if let Some(items) = fake.or_else(|| w.1.clone()) {
+                view.looks.insert(99, items);
+                view.look_received.insert(99, now);
+            }
         }
     }
     view
@@ -528,17 +538,23 @@ pub fn tick(m: &Mod) {
         }
     }
     if connected
-        && let Some(items) = crate::timed(m, "our clothes", || crate::outfit::changed(m))
+        && let Some((items, variants)) = crate::timed(m, "our clothes", || crate::outfit::changed(m))
         && let Some(c) = n.client.as_ref()
     {
         m.log(&format!("net: sending our clothes: {} items", items.len()));
-        c.look(items);
+        c.look_with_variants(items, variants);
     }
     let due = n.last_state.is_none_or(|at| at.elapsed() >= SEND_EVERY);
     // Said every few seconds while we have nothing to send: the others see
     // "no state yet", and only this log can say why.
     static UNREAD: Mutex<Option<Instant>> = Mutex::new(None);
-    if due && connected && player_state(m, 0).is_none() {
+    // The sampler consumes edge-triggered events (e.g. a single shot). The
+    // unreadable-state diagnostic must inspect this sample, not take another.
+    let snapshot = if due && (connected || n.record.is_some()) {
+        let start = *n.start.get_or_insert_with(Instant::now);
+        player_state(m, start.elapsed().as_millis() as u32)
+    } else { None };
+    if due && connected && snapshot.is_none() {
         let mut said = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
         if said.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
             *said = Some(Instant::now());
@@ -551,44 +567,41 @@ pub fn tick(m: &Mod) {
             ));
         }
     }
-    if due && (connected || n.record.is_some()) {
-        let start = *n.start.get_or_insert_with(Instant::now);
-        if let Some(mut state) = player_state(m, start.elapsed().as_millis() as u32) {
-            n.seq = n.seq.wrapping_add(1);
-            state.seq = n.seq;
-            if connected && let Some(c) = n.client.as_ref() {
-                if n.seq == 1 || n.seq % 600 == 0 {
-                    m.log(&format!("net: sending our position, number {}: ({:.1}, {:.1}, {:.1})", n.seq, state.pos[0], state.pos[1], state.pos[2]));
-                }
-                c.send_state(state);
+    if let Some(mut state) = snapshot {
+        n.seq = n.seq.wrapping_add(1);
+        state.seq = n.seq;
+        if connected && let Some(c) = n.client.as_ref() {
+            if n.seq == 1 || n.seq % 600 == 0 {
+                m.log(&format!("net: sending our position, number {}: ({:.1}, {:.1}, {:.1})", n.seq, state.pos[0], state.pos[1], state.pos[2]));
             }
-            if let Some((file, began, points, _)) = n.record.as_mut() {
-                let s = state;
-                let _ = writeln!(
-                    file,
-                    "{},{:.3},{:.3},{:.3},{:.2},{:.3},{},{:x},{:.2},{:.2},{}",
-                    began.elapsed().as_millis(),
-                    s.pos[0],
-                    s.pos[1],
-                    s.pos[2],
-                    s.heading,
-                    s.speed,
-                    s.flags,
-                    s.vehicle,
-                    s.pitch,
-                    s.roll,
-                    s.seat
-                );
-                *points += 1;
-            }
-            // Due every SEND_EVERY on average: frames longer than half of
-            // it would otherwise round each send up to two frames.
-            let now = Instant::now();
-            n.last_state = Some(match n.last_state {
-                Some(last) if now.duration_since(last) < SEND_EVERY * 2 => last + SEND_EVERY,
-                _ => now,
-            });
+            c.send_state(state);
         }
+        if let Some((file, began, points, _)) = n.record.as_mut() {
+            let s = state;
+            let _ = writeln!(
+                file,
+                "{},{:.3},{:.3},{:.3},{:.2},{:.3},{},{:x},{:.2},{:.2},{}",
+                began.elapsed().as_millis(),
+                s.pos[0],
+                s.pos[1],
+                s.pos[2],
+                s.heading,
+                s.speed,
+                s.flags,
+                s.vehicle,
+                s.pitch,
+                s.roll,
+                s.seat
+            );
+            *points += 1;
+        }
+        // Due every SEND_EVERY on average: frames longer than half of
+        // it would otherwise round each send up to two frames.
+        let now = Instant::now();
+        n.last_state = Some(match n.last_state {
+            Some(last) if now.duration_since(last) < SEND_EVERY * 2 => last + SEND_EVERY,
+            _ => now,
+        });
     }
     let Some(client) = n.client.as_ref() else { return };
     // Mid-teleport the game has enough to load: nothing of others' is made.
@@ -609,9 +622,8 @@ pub fn tick(m: &Mod) {
         combat::tick(m, client, &view);
         objects::tick(m, client, &view);
         npcs::tick(m, client, &view);
-        if let Some(me) = game::player_ped(m) {
-            crate::pose::tick(me, client, &view);
-        }
+        // puppets::tick already drives engine-native animation. Do not send or
+        // apply protocol 11 raw bone frames: no rig identity travels with them.
     }
 }
 

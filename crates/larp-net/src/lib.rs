@@ -636,6 +636,65 @@ mod tests {
     }
 
     #[test]
+    fn outfit_legacy_hello_never_gets_unsolicited_look_and_can_opt_in_by_publishing() {
+        let old = r#"{"t":"hello","name":"old","key":"key","version":11}"#;
+        assert!(matches!(serde_json::from_str::<proto::ClientMsg>(old).unwrap(), proto::ClientMsg::Hello { outfits: None, .. }));
+        let (_rt,server,addr)=serve();
+        let a=Client::connect(&addr,"Alice",Identity::generate().unwrap()).unwrap();
+        let b=Client::connect_with_capabilities(&addr,"Bob",Identity::generate().unwrap(),None,None).unwrap();
+        let ia=wait_for(&a,|v|v.players.len()==1).id.unwrap();
+        let ib=wait_for(&b,|v|v.players.len()==1).id.unwrap();
+        a.look(vec![7]);
+        a.command("test-barrier"); assert!(event(&a,|e|matches!(e,Event::Notice(_))).is_some());
+        let c=Client::connect_with_capabilities(&addr,"Cara",Identity::generate().unwrap(),None,None).unwrap();
+        let ic=wait_for(&c,|v|v.players.len()==2).id.unwrap();
+        assert!(server.handle().set_zone(ic,1)); assert!(server.handle().set_zone(ic,0));
+        for client in [&b,&c] {
+            client.command("test-barrier"); assert!(event(client,|e|matches!(e,Event::Notice(_))).is_some());
+            assert!(client.view().looks.is_empty());
+        }
+        b.look(vec![42]);
+        assert_eq!(wait_for(&b,|v|v.looks.contains_key(&ia)).looks[&ia],vec![7]);
+        assert_eq!(wait_for(&a,|v|v.looks.contains_key(&ib)).looks[&ib],vec![42]);
+        assert!(c.view().looks.is_empty());
+    }
+
+    #[test]
+    fn outfits_reach_silent_clients_on_update_late_join_and_zone_return() {
+        let (_rt, server, addr) = serve();
+        let a = Client::connect(&addr, "Alice", Identity::generate().unwrap()).unwrap();
+        let ident = Identity::generate().unwrap();
+        let b = Client::connect(&addr, "Bob", Identity::from_pkcs8(&id_bytes(&ident)).unwrap()).unwrap();
+        let ia = wait_for(&a, |v|v.players.len()==1).id.unwrap();
+        let ib = wait_for(&b, |v|v.players.len()==1).id.unwrap();
+        let expect_look = |client:&Client, who:u32, items:&[u32]| {
+            let view = wait_for(client, |v|v.looks.get(&who).map(Vec::as_slice)==Some(items));
+            assert_eq!(view.looks.get(&who).map(Vec::as_slice),Some(items));
+        };
+        a.look(vec![11,22]); // Bob never sends his outfit.
+        expect_look(&b,ia,&[11,22]);
+        let c=Client::connect(&addr,"Cara",Identity::generate().unwrap()).unwrap();
+        expect_look(&c,ia,&[11,22]); // new client: no upload, cached look
+        assert!(server.handle().set_zone(ib,5));
+        let v=wait_for(&b,|v| !v.players.contains_key(&ia));
+        assert!(!v.looks.contains_key(&ia));
+        a.look(vec![33]); expect_look(&c,ia,&[33]);
+        assert!(!b.view().looks.contains_key(&ia));
+        b.look(vec![44]); // invisible to other zone until re-entry
+        // Both messages on Bob's reliable stream: a command response is a barrier.
+        b.command("outfit_test_barrier");
+        assert!(event(&b,|e|matches!(e, Event::Notice(_))).is_some());
+        assert!(!a.view().looks.contains_key(&ib));
+        assert!(server.handle().set_zone(ib,0));
+        expect_look(&b,ia,&[33]); expect_look(&a,ib,&[44]);
+        // Replacing the same identity starts a new session: stale clothes clear.
+        let replacement=Client::connect(&addr,"Bob",ident).unwrap();
+        expect_look(&replacement,ia,&[33]);
+        assert!(!wait_for(&a,|v| !v.looks.contains_key(&ib)).looks.contains_key(&ib));
+        a.look(vec![55]); expect_look(&replacement,ia,&[55]);
+    }
+
+    #[test]
     fn people_left_behind_go_to_whoever_is_by_them() {
         let (_rt, server, addr) = serve();
         let a = Client::connect(&addr, "a", Identity::generate().unwrap()).unwrap();
@@ -652,6 +711,62 @@ mod tests {
         let v = wait_for(&b, |v| v.objects.values().any(|o| o.owner == ib));
         assert!(v.objects.values().any(|o| o.owner == ib), "{v:?}");
         drop(server);
+    }
+
+    #[test]
+    fn model_bound_look_variants_update_and_replay_without_breaking_hash_only_looks() {
+        use crate::proto::{ClientMsg, LookVariants, ServerMsg};
+        let old = r#"{"t":"look","items":[27]}"#;
+        assert_eq!(serde_json::from_str::<ClientMsg>(old).unwrap(), ClientMsg::Look { items: vec![27], variants: None });
+        let old = r#"{"t":"look","from":1,"items":[27]}"#;
+        assert_eq!(serde_json::from_str::<ServerMsg>(old).unwrap(), ServerMsg::Look { from: 1, items: vec![27], variants: None });
+
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let a = join("Outfit owner");
+        let id = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        let b = join("Observer");
+        wait_for(&a, |v| v.players.len() == 1);
+        let v = |tag| LookVariants { model: 0x2_0000_0042, pairs: vec![(27, tag)] };
+        a.look_with_variants(vec![27], Some(v(31)));
+        assert_eq!(wait_for(&b, |x| x.look_variants.get(&id) == Some(&v(31))).look_variants[&id], v(31));
+        a.look_with_variants(vec![27], Some(v(32)));
+        assert_eq!(wait_for(&b, |x| x.look_variants.get(&id) == Some(&v(32))).look_variants[&id], v(32));
+        let later = join("Late observer");
+        let snapshot = wait_for(&later, |x| x.look_variants.contains_key(&id));
+        assert_eq!(snapshot.look_variants[&id], v(32));
+        assert_eq!(snapshot.looks[&id], vec![27]);
+        a.look_with_variants(vec![27], Some(LookVariants { model: v(32).model, pairs: vec![(29, 33)] }));
+        let fallback = wait_for(&later, |x| !x.look_variants.contains_key(&id));
+        assert!(!fallback.look_variants.contains_key(&id));
+        assert_eq!(fallback.looks[&id], vec![27]);
+    }
+
+    #[test]
+    fn observer_follows_new_object_owner_even_when_its_sender_sequence_is_lower() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let (a,b,c)=(join("Driver A"),join("Driver B"),join("Observer"));
+        let ib=wait_for(&b, |v|v.players.len()==2).id.unwrap();
+        let pos=|x| [x,0.,0.];
+        for client in [&a,&b,&c] {
+            client.send_state(PlayerState {seq:1, pos:pos(1.), ..Default::default()});
+        }
+        a.spawn_object(ObjectKind::Vehicle, 0x3d45,pos(1.),0.);
+        let o=wait_for(&c, |v| !v.objects.is_empty()).objects.into_values().next().unwrap();
+        let move_car=|client:&Client,seq,x|client.send_object_state(o.id,PlayerState {seq,pos:pos(x),..Default::default()});
+        let saw=|x| {
+            let v=wait_for(&c, |v| v.object_states.get(&o.id).is_some_and(|(s,_)|s.pos==pos(x)));
+            assert_eq!(v.object_states[&o.id].0.pos,pos(x)); v.object_states[&o.id].0.seq
+        };
+        move_car(&a,90_000,2.); let old=saw(2.);
+        b.take(o.id);
+        assert_eq!(wait_for(&c,|v|v.objects[&o.id].owner==ib).objects[&o.id].owner,ib);
+        move_car(&b,2,3.); assert_eq!(saw(3.),old.wrapping_add(1));
+        move_car(&a,90_001,5.); // former owner
+        move_car(&b,1,6.);      // reordered new-owner state
+        move_car(&b,3,4.); assert_eq!(saw(4.),old.wrapping_add(2));
+        assert!(c.view().object_history[&o.id].iter().all(|(s,_)| s.pos!=pos(5.) && s.pos!=pos(6.)));
     }
 
     #[test]

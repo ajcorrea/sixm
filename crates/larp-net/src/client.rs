@@ -107,6 +107,9 @@ pub struct View {
     pub poses: HashMap<u32, (u32, std::sync::Arc<[u8]>, Instant)>,
     /// What each player wears (clothing items' hashes).
     pub looks: HashMap<u32, Vec<u32>>,
+    pub look_variants: HashMap<u32, crate::proto::LookVariants>,
+    /// Arrival time for rejecting an outfit cached before a model change.
+    pub look_received: HashMap<u32, Instant>,
     /// The server's world as last sent, and when it came ([`View::world_now`]).
     pub world: Option<(World, Instant)>,
     /// The shared objects, by id.
@@ -175,6 +178,10 @@ impl Client {
     /// As [`Client::connect`], and when `fingerprint` is given (hex SHA-256,
     /// as the server list shows it) only to a server with that certificate.
     pub fn connect_pinned(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>) -> Result<Client, Error> {
+        Self::connect_with_capabilities(addr, name, identity, fingerprint, Some(true))
+    }
+
+    pub(crate) fn connect_with_capabilities(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, outfits: Option<bool>) -> Result<Client, Error> {
         let to = resolve(addr)?;
         let pin = fingerprint.map(|f| f.trim().to_ascii_lowercase()).filter(|f| !f.is_empty());
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -188,7 +195,7 @@ impl Client {
         let view = Arc::new(Mutex::new(View { status: format!("connecting to {to}"), ..View::default() }));
         let (v, name) = (view.clone(), name.to_owned());
         runtime.spawn(async move {
-            let why = match run(to, name, identity, pin, rx, etx.clone(), v.clone()).await {
+            let why = match run(to, name, identity, pin, outfits, rx, etx.clone(), v.clone()).await {
                 Ok(why) => why,
                 Err(e) => e.to_string(),
             };
@@ -262,7 +269,12 @@ impl Client {
 
     /// What our player wears.
     pub fn look(&self, items: Vec<u32>) {
-        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Look { items }));
+        self.look_with_variants(items, None);
+    }
+
+    pub fn look_with_variants(&self, items: Vec<u32>, variants: Option<crate::proto::LookVariants>) {
+        let variants = variants.and_then(|v| v.checked(&items));
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Look { items, variants }));
     }
 
     /// We died (killed by player `killer`, if one).
@@ -348,6 +360,7 @@ async fn run(
     name: String,
     identity: Identity,
     pin: Option<String>,
+    outfits: Option<bool>,
     mut cmd: mpsc::UnboundedReceiver<Cmd>,
     events: std::sync::mpsc::Sender<Event>,
     view: Arc<Mutex<View>>,
@@ -360,7 +373,7 @@ async fn run(
         .map_err(|_| Error::Io(format!("no answer from {to} in 8 s")))?
         .map_err(|e| Error::Io(e.to_string()))?;
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
-    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION }).await?;
+    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, outfits }).await?;
     let nonce = match read_msg::<ServerMsg>(&mut recv).await? {
         Some(ServerMsg::Challenge { nonce }) => nonce,
         Some(ServerMsg::Refused { reason }) => {
@@ -451,6 +464,8 @@ async fn run(
                         v.states.remove(&player.id);
                         v.history.remove(&player.id);
                         v.looks.remove(&player.id);
+                        v.look_variants.remove(&player.id);
+                        v.look_received.remove(&player.id);
                         v.players.insert(player.id, player.clone());
                     }
                     let _ = events.send(Event::Joined(player));
@@ -461,6 +476,8 @@ async fn run(
                     v.states.remove(&id);
                     v.history.remove(&id);
                     v.looks.remove(&id);
+                    v.look_variants.remove(&id);
+                    v.look_received.remove(&id);
                     v.player_rtt.remove(&id);
                     drop(v);
                     let _ = events.send(Event::Left(id));
@@ -486,7 +503,16 @@ async fn run(
                     let _ = events.send(Event::World(world));
                 }
                 Some(ServerMsg::Impact { from, impact }) => { let _ = events.send(Event::Impact { from, impact }); }
-                Some(ServerMsg::Look { from, items }) => { lock(&view).looks.insert(from, items); }
+                Some(ServerMsg::Look { from, items, variants }) => {
+                    let mut v = lock(&view);
+                    if let Some(variants) = variants.and_then(|x| x.checked(&items)) {
+                        v.look_variants.insert(from, variants);
+                    } else {
+                        v.look_variants.remove(&from);
+                    }
+                    v.looks.insert(from, items);
+                    v.look_received.insert(from, Instant::now());
+                }
                 Some(ServerMsg::Melee { from, target }) => { let _ = events.send(Event::Melee { from, target }); }
                 Some(ServerMsg::Died { id, killer, weapon }) => { let _ = events.send(Event::Died { id, killer, weapon }); }
                 Some(ServerMsg::Respawned { id }) => { let _ = events.send(Event::Respawned(id)); }
