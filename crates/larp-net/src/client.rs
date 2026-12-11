@@ -88,6 +88,8 @@ impl std::fmt::Display for Event {
 pub struct View {
     /// What the connection is doing, in words.
     pub status: String,
+    pub street_session: Option<u64>,
+    pub street_denied: Option<u32>,
     pub id: Option<u32>,
     /// Everyone else, by id.
     pub players: BTreeMap<u32, PlayerInfo>,
@@ -182,6 +184,10 @@ impl Client {
     }
 
     pub(crate) fn connect_with_capabilities(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, outfits: Option<bool>) -> Result<Client, Error> {
+        Self::connect_caps(addr,name,identity,fingerprint,outfits,true)
+    }
+
+    pub(crate) fn connect_caps(addr:&str,name:&str,identity:Identity,fingerprint:Option<&str>,outfits:Option<bool>,street:bool)->Result<Client,Error>{
         let to = resolve(addr)?;
         let pin = fingerprint.map(|f| f.trim().to_ascii_lowercase()).filter(|f| !f.is_empty());
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -195,7 +201,7 @@ impl Client {
         let view = Arc::new(Mutex::new(View { status: format!("connecting to {to}"), ..View::default() }));
         let (v, name) = (view.clone(), name.to_owned());
         runtime.spawn(async move {
-            let why = match run(to, name, identity, pin, outfits, rx, etx.clone(), v.clone()).await {
+            let why = match run(to, name, identity, pin, outfits, street, rx, etx.clone(), v.clone()).await {
                 Ok(why) => why,
                 Err(e) => e.to_string(),
             };
@@ -218,8 +224,21 @@ impl Client {
         rx.try_iter().collect()
     }
 
+    pub fn street_denied(&self,request:u32)->bool{lock(&self.view).street_denied==Some(request)}
+    pub fn enrollment_session(&self)->Option<u64>{
+        let v=lock(&self.view); v.id.and(v.street_session)
+    }
+    pub fn enroll_street(&self, session:u64, request:u32, model:u64, pos:[f32;3], heading:f32) {
+        if self.enrollment_session()==Some(session) { let _=self.cmd.send(Cmd::Msg(ClientMsg::EnrollStreet{session,request,model,pos,heading})); }
+    }
+
     pub fn ping(&self, player: u32) {
         let _ = self.cmd.send(Cmd::Ping(player));
+    }
+
+    /// True only once the server has admitted this client.
+    pub fn joined(&self) -> bool {
+        lock(&self.view).id.is_some()
     }
 
     /// A frame of our voice, counted by `seq`.
@@ -298,6 +317,11 @@ impl Client {
     }
 
     /// Asks for object `object` to be ours.
+    /// Send only after an object from the server advertised a paint epoch.
+    pub fn vehicle_paint(&self, object: u32, epoch: u64, model: u64, paint: crate::VehiclePaint) {
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::VehiclePaint { object, epoch, model, paint }));
+    }
+
     pub fn take(&self, object: u32) {
         let _ = self.cmd.send(Cmd::Msg(ClientMsg::Take { object }));
     }
@@ -361,6 +385,7 @@ async fn run(
     identity: Identity,
     pin: Option<String>,
     outfits: Option<bool>,
+    street: bool,
     mut cmd: mpsc::UnboundedReceiver<Cmd>,
     events: std::sync::mpsc::Sender<Event>,
     view: Arc<Mutex<View>>,
@@ -373,7 +398,7 @@ async fn run(
         .map_err(|_| Error::Io(format!("no answer from {to} in 8 s")))?
         .map_err(|e| Error::Io(e.to_string()))?;
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
-    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, outfits }).await?;
+    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, outfits, street:street.then_some(true) }).await?;
     let nonce = match read_msg::<ServerMsg>(&mut recv).await? {
         Some(ServerMsg::Challenge { nonce }) => nonce,
         Some(ServerMsg::Refused { reason }) => {
@@ -385,9 +410,10 @@ async fn run(
     let nonce = tls::unhex(&nonce).ok_or_else(|| Error::Protocol("challenge not hex".into()))?;
     write_msg(&mut send, &ClientMsg::Proof { signature: identity.sign_hex(&nonce) }).await?;
     let (id, players) = match read_msg::<ServerMsg>(&mut recv).await? {
-        Some(ServerMsg::Welcome { id, players, world, objects, resources }) => {
+        Some(ServerMsg::Welcome { id, players, world, objects, resources,street_session }) => {
             let mut v = lock(&view);
             v.world = Some((world, Instant::now()));
+            v.street_session=street_session.filter(|_|street);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
             drop(v);
             let _ = events.send(Event::World(world));
@@ -516,6 +542,7 @@ async fn run(
                 Some(ServerMsg::Melee { from, target }) => { let _ = events.send(Event::Melee { from, target }); }
                 Some(ServerMsg::Died { id, killer, weapon }) => { let _ = events.send(Event::Died { id, killer, weapon }); }
                 Some(ServerMsg::Respawned { id }) => { let _ = events.send(Event::Respawned(id)); }
+                Some(ServerMsg::StreetDenied{request}) => {lock(&view).street_denied=Some(request);}
                 Some(ServerMsg::Object { mut object }) => {
                     let mut v=lock(&view);
                     let old=v.objects.get(&object.id).map(|o|(o.owner,o.tag));

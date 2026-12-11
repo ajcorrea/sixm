@@ -1,0 +1,877 @@
+//! Nearby push-to-talk voice on Windows. Device I/O stays off the game thread.
+use cpal::{FromSample, Sample, SampleFormat, SizedSample, traits::{DeviceTrait, HostTrait, StreamTrait}};
+use larp_mod_api::{Mod, vk};
+use larp_net::{Client, proto::{LEGACY_VOICE_LEN, MAX_OPUS_VOICE, OPUS_VOICE_MARKER, voice_extension}};
+use opus_pure::{Application, OpusEncoder, OpusDecoder};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering}, mpsc::{self, Receiver, SyncSender}},
+    io::{self, ErrorKind},
+    path::Path,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const RATE: u32 = 16000;
+const MIC_RATE: u32 = 48000;
+const MIC_SAMPLES: usize = MIC_RATE as usize / 50;
+const MODEL_FRAME: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+const SAMPLES: usize = 320;
+const MARKER: u8 = 0x61;
+const WIRE: usize = LEGACY_VOICE_LEN;
+const STALE: Duration = Duration::from_millis(180);
+const HOLD: Duration = Duration::from_millis(140);
+const MAX_SPEAKERS: usize = 8;
+const OFF_FILE: &str = "voice-off.txt";
+const PREF_FILE: &str = "voice-settings.json";
+const DEFAULT_MIC: u16 = 250;
+const DEFAULT_OUTPUT: u16 = 150;
+static NOISE_SUPPRESSION: AtomicBool = AtomicBool::new(true);
+static MIC_GAIN: AtomicU32 = AtomicU32::new(DEFAULT_MIC as u32);
+static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(DEFAULT_OUTPUT as u32);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Preferences {
+    enabled: bool,
+    noise_suppression: bool,
+    mic: u16,
+    output: u16,
+}
+
+impl Default for Preferences {
+    fn default() -> Self { Self { enabled: true, noise_suppression: true, mic: DEFAULT_MIC, output: DEFAULT_OUTPUT } }
+}
+
+fn valid(p: Preferences) -> bool {
+    (50..=400).contains(&p.mic) && p.mic % 25 == 0 && p.output <= 200 && p.output % 25 == 0
+}
+
+fn preferences() -> Preferences {
+    Preferences { enabled: ENABLED.load(Ordering::Acquire),
+        noise_suppression: NOISE_SUPPRESSION.load(Ordering::Relaxed),
+        mic: MIC_GAIN.load(Ordering::Relaxed) as u16,
+        output: OUTPUT_GAIN.load(Ordering::Relaxed) as u16 }
+}
+
+fn apply(p: Preferences) {
+    NOISE_SUPPRESSION.store(p.noise_suppression, Ordering::Relaxed);
+    MIC_GAIN.store(p.mic.into(), Ordering::Relaxed);
+    OUTPUT_GAIN.store(p.output.into(), Ordering::Relaxed);
+    ENABLED.store(p.enabled, Ordering::Release);
+}
+
+fn encode(p: Preferences) -> serde_json::Value {
+    serde_json::json!({"enabled":p.enabled,"noiseSuppression":p.noise_suppression,"mic":p.mic,"output":p.output})
+}
+
+fn decode(v: &serde_json::Value) -> Option<Preferences> {
+    let p = Preferences { enabled:v["enabled"].as_bool()?,
+        // Older settings did not store this flag. Preserve their other preferences.
+        noise_suppression: match v.get("noiseSuppression") { Some(x) => x.as_bool()?, None => true },
+        mic:u16::try_from(v["mic"].as_u64()?).ok()?,
+        output:u16::try_from(v["output"].as_u64()?).ok()? };
+    valid(p).then_some(p)
+}
+
+pub fn settings_model() -> serde_json::Value {
+    if !crate::resources::voice_running() { return serde_json::Value::Null; }
+    serde_json::json!({"current":encode(preferences()),"defaults":encode(Preferences::default())})
+}
+
+pub fn save_settings(m: &Mod, body: &serde_json::Value) -> Result<(), String> {
+    if !crate::resources::voice_running() { return Err("This server isn't running the voice resource.".into()); }
+    let p = decode(body).ok_or("Invalid or out-of-range voice settings.")?;
+    save_preferences(&m.data_dir(), p).map_err(|err|format!("Could not save voice settings: {err}"))?;
+    apply(p);
+    if !p.enabled { stop(); }
+    Ok(())
+}
+
+type Pcm = [f32; SAMPLES];
+type MicPcm = [f32; MIC_SAMPLES];
+type Capture = (Instant, MicPcm);
+type Encoded = (Instant, Vec<u8>);
+type Play = (u32, u32, Arc<[u8]>, Instant);
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static SEQ: AtomicU32 = AtomicU32::new(1);
+static AUDIO: Mutex<Option<Audio>> = Mutex::new(None);
+static MUTED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+
+// An explicitly requested, bounded test. Only counts and device states
+// leave the client; no samples, level values, names, or device identifiers.
+static DIAG: Mutex<Option<Diagnostic>> = Mutex::new(None);
+static CAPTURED: AtomicU32 = AtomicU32::new(0);
+static MIC_ERRORS: AtomicU32 = AtomicU32::new(0);
+static MIC_OPENED: AtomicU32 = AtomicU32::new(0);
+static MIXED: AtomicU32 = AtomicU32::new(0);
+static AUDIBLE_CALLBACKS: AtomicU32 = AtomicU32::new(0);
+const DIAG_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct TickCounts {
+    key: u32,
+    focus_block: u32,
+    ui_block: u32,
+    talk: u32,
+    tx: u32,
+    signal: u32,
+    rx: u32,
+    queued: u32,
+    muted: u32,
+}
+
+struct Diagnostic {
+    until: Instant,
+    next: Instant,
+    before: [u32; 5],
+    ticks: TickCounts,
+}
+
+fn audio_counts() -> [u32; 5] {
+    [&CAPTURED, &MIC_OPENED, &MIC_ERRORS, &MIXED, &AUDIBLE_CALLBACKS]
+        .map(|count| count.load(Ordering::Relaxed))
+}
+
+impl Diagnostic {
+    fn new(now: Instant) -> Self {
+        Self { until: now + Duration::from_secs(30), next: now + DIAG_INTERVAL,
+            before: audio_counts(), ticks: TickCounts::default() }
+    }
+
+    fn report(&mut self, now: Instant, joined: bool, output: u8) -> Option<String> {
+        if now < self.next { return None; }
+        self.next = now + DIAG_INTERVAL;
+        let current = audio_counts();
+        let [captured, opened, mic_errors, mixed, play] =
+            std::array::from_fn(|i| current[i].wrapping_sub(self.before[i]));
+        self.before = current;
+        let t = std::mem::take(&mut self.ticks);
+        let enabled = u8::from(ENABLED.load(Ordering::Acquire));
+        let joined = u8::from(joined);
+        Some(format!(
+            "ev=voice_diag build={} enabled={enabled} joined={joined} key={} focus_block={} ui_block={} talk={} mic_open={opened} mic_err={mic_errors} capture={captured} tx={} signal={} rx={} queued={} muted={} mixed={mixed} speaker={output} play={play}",
+            crate::update::BUILD, t.key, t.focus_block, t.ui_block, t.talk, t.tx, t.signal, t.rx, t.queued, t.muted))
+    }
+}
+
+struct Audio {
+    stop: Arc<AtomicBool>,
+    capture: Arc<AtomicBool>,
+    lease: Arc<Mutex<Option<Instant>>>,
+    input: Arc<AtomicU8>,
+    output: Arc<AtomicU8>,
+    play: SyncSender<Play>,
+    heard: Receiver<Encoded>,
+    announced: bool,
+    worker: JoinHandle<()>,
+}
+
+// Keep quiet speech linear; roll off peaks instead of hard clipping.
+fn boosted(sample: f32, percent: u32) -> f32 {
+    if !sample.is_finite() { return 0.0; }
+    let scaled = sample * (percent as f32 * 0.01);
+    let a = scaled.abs();
+    if a <= 0.65 { return scaled; }
+    let peak = (a - 0.65).min(100.0);
+    scaled.signum() * (0.65 + 0.33 * peak / (0.33 + peak))
+}
+
+fn compand(sample: f32) -> u8 {
+    let x = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+    (128.0 + 127.0 * x.signum() * (255.0 * x.abs()).ln_1p() / 256.0_f32.ln()).round() as u8
+}
+
+fn expand(sample: u8) -> f32 {
+    let x = ((f32::from(sample) - 128.0) / 127.0).clamp(-1.0, 1.0);
+    x.signum() * (x.abs() * 256.0_f32.ln()).exp_m1() / 255.0
+}
+
+struct Resampler {
+    phase: u32,
+    sum: f32,
+    n: u32,
+    frame: MicPcm,
+    index: usize,
+}
+
+impl Resampler {
+    fn new() -> Self {
+        Self { phase:0, sum:0.0, n:0, frame:[0.0; MIC_SAMPLES], index:0 }
+    }
+
+    fn push(&mut self, sample: f32, device_rate: u32) -> Option<MicPcm> {
+        self.sum += if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+        self.n += 1;
+        self.phase += MIC_RATE;
+        if self.phase < device_rate { return None; }
+        let sample = self.sum / self.n as f32;
+        self.sum = 0.0;
+        self.n = 0;
+        let mut frame = None;
+        while self.phase >= device_rate {
+            self.phase -= device_rate;
+            self.frame[self.index] = sample;
+            self.index += 1;
+            if self.index == MIC_SAMPLES { self.index = 0; frame = Some(self.frame); }
+        }
+        frame
+    }
+}
+
+// Denoise before mic gain and normalization so quiet room noise isn't boosted.
+// The model and its scratch buffers live on the voice worker, never the audio callback.
+struct CaptureFilter {
+    model: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    residual_gain: f32,
+    previous: f32,
+    high_pass: f32,
+}
+
+impl Default for CaptureFilter {
+    fn default() -> Self {
+        Self { model: None, residual_gain: 1.0, previous: 0.0, high_pass: 0.0 }
+    }
+}
+
+impl CaptureFilter {
+    fn process(&mut self, mut frame: MicPcm, suppress: bool, gain: u32) -> Pcm {
+        if suppress {
+            let model = self.model.get_or_insert_with(nnnoiseless::DenoiseState::new);
+            let mut input = [0.0; MODEL_FRAME];
+            let mut clean = [0.0; MODEL_FRAME];
+            for chunk in frame.chunks_exact_mut(MODEL_FRAME) {
+                for (out, &sample) in input.iter_mut().zip(chunk.iter()) {
+                    *out = sample * 32767.0;
+                }
+                let speech = model.process_frame(&mut clean, &input);
+                // Taper residual noise between words, not a hard gate. Open quickly
+                // for speech and close slowly enough to keep word endings intact.
+                let target = 0.24 + 0.76 * ((speech - 0.08) / 0.36).clamp(0.0, 1.0);
+                let speed = if target > self.residual_gain { 0.90 } else { 0.10 };
+                self.residual_gain += (target - self.residual_gain) * speed;
+                for (out, sample) in chunk.iter_mut().zip(clean) {
+                    *out = sample * self.residual_gain / 32767.0;
+                }
+            }
+        } else {
+            self.model = None;
+            self.residual_gain = 1.0;
+        }
+        // 48 kHz capture becomes the existing 16 kHz, 20 ms network frame.
+        let ratio = (MIC_RATE / RATE) as usize;
+        std::array::from_fn(|i| {
+            let sample = frame[i*ratio..(i+1)*ratio].iter().sum::<f32>() / ratio as f32;
+            self.high_pass = sample - self.previous + 0.98 * self.high_pass;
+            self.previous = sample;
+            boosted(self.high_pass, gain)
+        })
+    }
+}
+
+fn encode_frame(pcm: &Pcm, encoder: Option<&mut OpusEncoder>) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(WIRE + MAX_OPUS_VOICE + 1);
+    frame.push(MARKER);
+    frame.extend(pcm.chunks_exact(2).map(|p| compand((p[0] + p[1]) * 0.5)));
+    if let Some(codec) = encoder {
+        let mut packet = [0; MAX_OPUS_VOICE];
+        if let Ok(n) = codec.encode(pcm, SAMPLES, &mut packet) && n > 0 {
+            frame.push(OPUS_VOICE_MARKER);
+            frame.extend_from_slice(&packet[..n]);
+        }
+    }
+    frame
+}
+
+fn legacy_pcm(frame: &[u8]) -> Pcm {
+    std::array::from_fn(|i| {
+        let a = expand(frame[1 + i / 2]);
+        if i % 2 == 0 { a } else { (a + expand(frame[(2 + i / 2).min(WIRE - 1)])) * 0.5 }
+    })
+}
+
+/// Independent decoder history for each speaker, never on a device callback.
+#[derive(Default)]
+struct Decoders(HashMap<u32, (OpusDecoder, Instant, Option<u32>)>);
+
+impl Decoders {
+    fn frame(&mut self, id: u32, seq: u32, frame: &[u8], now: Instant) -> Option<Pcm> {
+        if frame.first() != Some(&MARKER) { return None; }
+        if frame.len() == WIRE { self.0.remove(&id); return Some(legacy_pcm(frame)); }
+        let (legacy, packet) = voice_extension(frame)?;
+        self.0.retain(|_, (_, last, _)| now.saturating_duration_since(*last) < Duration::from_millis(320));
+        if !self.0.contains_key(&id) && self.0.len() < MAX_SPEAKERS && let Ok(codec) = OpusDecoder::new(RATE as i32, 1) {
+            self.0.insert(id,(codec,now,None));
+        }
+        if let Some((codec,last,prev)) = self.0.get_mut(&id) {
+            let delta = prev.map_or(1, |n| seq.wrapping_sub(n));
+            if delta == 0 || delta >= 1 << 31 { return None; }
+            let mut pcm = [0.0; SAMPLES];
+            if delta == 2 { let _ = codec.decode(&[], SAMPLES, &mut pcm); }
+            if delta > 2 { let _ = codec.reset_state(); }
+            *last = now; *prev = Some(seq);
+            if codec.decode(packet, SAMPLES, &mut pcm).ok() == Some(SAMPLES) {
+                return Some(pcm.map(|x| if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 }));
+            }
+            let _ = codec.reset_state();
+        }
+        Some(legacy_pcm(legacy))
+    }
+}
+
+/// Playback gain per remote speaker, after decoding and before mixing.
+struct VoiceLevel { gain: f32 }
+
+impl Default for VoiceLevel {
+    fn default() -> Self { Self { gain: 1.0 } }
+}
+
+impl VoiceLevel {
+    fn frame(&mut self, pcm: &mut [f32; SAMPLES]) {
+        const TARGET: f32 = 0.11;
+        const MAX_GAIN: f32 = 16.0;
+        let (energy, peak) = pcm.iter().fold((0.0_f32, 0.0_f32), |(energy, peak), &x|
+            (energy + x*x, peak.max(x.abs())));
+        let rms = (energy / SAMPLES as f32).sqrt();
+        // Do not boost digital silence or sub-threshold background hiss.
+        if rms < 0.0015 || peak < 0.003 { return; }
+        // Upward leveling only: already strong material keeps its dynamics.
+        // The first sample of a loud frame must not inherit a quiet frame's boost.
+        let ceiling = (0.64 / peak).clamp(1.0, MAX_GAIN);
+        let wanted = (TARGET / rms).clamp(1.0, ceiling);
+        let from = self.gain.min(wanted);
+        self.gain = from + (wanted - from) * 0.27;
+        for (i, x) in pcm.iter_mut().enumerate() {
+            *x *= from + (self.gain - from) * ((i + 1) as f32 / SAMPLES as f32);
+        }
+    }
+}
+
+struct Talker {
+    seq: u32,
+    last: Instant,
+    samples: VecDeque<f32>,
+    playing: bool,
+    level: VoiceLevel,
+}
+
+#[derive(Default)]
+struct Mixer(HashMap<u32, Talker>);
+
+impl Mixer {
+    #[cfg(test)]
+    fn push(&mut self, id: u32, seq: u32, arrived: Instant, frame: &[u8], now: Instant) {
+        if frame.len() == WIRE && frame[0] == MARKER { self.push_pcm(id,seq,arrived,legacy_pcm(frame),now); }
+    }
+
+    fn push_pcm(&mut self, id: u32, seq: u32, arrived: Instant, mut pcm: Pcm, now: Instant) {
+        if now.saturating_duration_since(arrived) > STALE { return; }
+        self.0.retain(|_, t| now.saturating_duration_since(t.last) < Duration::from_millis(320));
+        if !self.0.contains_key(&id) && self.0.len() >= MAX_SPEAKERS { return; }
+        let t = self.0.entry(id).or_insert_with(|| Talker {
+            seq: seq.wrapping_sub(1), last: arrived, samples: VecDeque::with_capacity(4*SAMPLES), playing: false, level: VoiceLevel::default(),
+        });
+        let delta = seq.wrapping_sub(t.seq);
+        if delta == 0 || delta >= 1 << 31 { return; }
+        if delta > 10 { t.samples.clear(); t.playing = false; t.level = VoiceLevel::default(); }
+        t.seq = seq;
+        t.last = arrived;
+        while t.samples.len() > 3*SAMPLES { t.samples.pop_front(); }
+        t.level.frame(&mut pcm);
+        t.samples.extend(pcm);
+        MIXED.fetch_add(1, Ordering::Relaxed);
+    }
+    fn next(&mut self, now: Instant) -> f32 {
+        let mut sample = 0.0;
+        let mut count: usize = 0;
+        for t in self.0.values_mut() {
+            if now.saturating_duration_since(t.last) > STALE { t.samples.clear(); t.playing = false; continue; }
+            if t.samples.len() >= 2*SAMPLES || now.saturating_duration_since(t.last) >= Duration::from_millis(45) {
+                t.playing = true;
+            }
+            if t.playing {
+                if let Some(x) = t.samples.pop_front() { sample += x; count += 1; }
+                else { t.playing = false; }
+            }
+        }
+        0.8 * sample / (count.max(1) as f32).sqrt()
+    }
+}
+
+fn mic(send: SyncSender<Capture>, gate: Arc<AtomicBool>, status: Arc<AtomicU8>) -> Option<cpal::Stream> {
+    let device = cpal::default_host().default_input_device()?;
+    let supported = device.default_input_config().ok()?;
+    let config = supported.config();
+    let ch = usize::from(config.channels);
+    let rate = config.sample_rate;
+    if ch == 0 || rate < 8000 { return None; }
+    fn build<T: SizedSample>(device: &cpal::Device, config: &cpal::StreamConfig,
+        ch: usize, rate: u32, send: SyncSender<Capture>, gate: Arc<AtomicBool>, status: Arc<AtomicU8>) -> Option<cpal::Stream>
+    where f32: FromSample<T> {
+        let mut enc = Resampler::new();
+        let mut channel = 0;
+        let mut levels = vec![0.0_f32; ch];
+        device.build_input_stream(config, move |buf: &[T], _| {
+            if !gate.load(Ordering::Acquire) { enc = Resampler::new(); return; }
+            if ch > 1 {
+                levels.fill(0.0);
+                for channels in buf.chunks_exact(ch) {
+                    for (sum, x) in levels.iter_mut().zip(channels) {
+                        let x = f32::from_sample(*x);
+                        if x.is_finite() { *sum += x.clamp(-1.0, 1.0).powi(2); }
+                    }
+                }
+                for i in 0..ch { if levels[i] > 2.0 * levels[channel] { channel = i; } }
+            }
+            for channels in buf.chunks_exact(ch) {
+                let mono = f32::from_sample(channels[channel]);
+                if let Some(frame) = enc.push(mono, rate) {
+                    CAPTURED.fetch_add(1, Ordering::Relaxed);
+                    let _ = send.try_send((Instant::now(), frame));
+                }
+            }
+        }, move |_| {
+            status.store(2, Ordering::Release);
+            MIC_ERRORS.fetch_add(1, Ordering::Relaxed);
+        }, None).ok()
+    }
+    let stream = match supported.sample_format() {
+        SampleFormat::F32 => build::<f32>(&device, &config, ch, rate, send, gate, status),
+        SampleFormat::I16 => build::<i16>(&device, &config, ch, rate, send, gate, status),
+        SampleFormat::U16 => build::<u16>(&device, &config, ch, rate, send, gate, status),
+        SampleFormat::I32 => build::<i32>(&device, &config, ch, rate, send, gate, status),
+        _ => None,
+    }?;
+    stream.play().ok()?;
+    Some(stream)
+}
+
+fn speakers(shared: Arc<Mutex<Mixer>>, status: Arc<AtomicU8>) -> Option<cpal::Stream> {
+    let device = cpal::default_host().default_output_device()?;
+    let supported = device.default_output_config().ok()?;
+    let config = supported.config();
+    let ch = usize::from(config.channels);
+    let rate = config.sample_rate;
+    if ch == 0 || rate < 8000 { return None; }
+    fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: &cpal::StreamConfig,
+        ch: usize, rate: u32, shared: Arc<Mutex<Mixer>>, status: Arc<AtomicU8>) -> Option<cpal::Stream> {
+        let mut phase = rate;
+        let mut current = 0.0;
+        device.build_output_stream(config, move |buf: &mut [T], _| {
+            let mut mix = shared.try_lock().ok();
+            let mut audible = false;
+            let gain = OUTPUT_GAIN.load(Ordering::Relaxed);
+            let now = Instant::now();
+            for channels in buf.chunks_mut(ch) {
+                while phase >= rate {
+                    phase -= rate;
+                    current = mix.as_mut().map_or(0.0, |m| m.next(now));
+                }
+                phase += RATE;
+                let out = if mix.is_some() { boosted(current, gain) } else { 0.0 };
+                audible |= out.abs() >= 0.001;
+                channels.fill(T::from_sample(out));
+            }
+            if audible { AUDIBLE_CALLBACKS.fetch_add(1, Ordering::Relaxed); }
+        }, move |_| { status.store(2, Ordering::Release); }, None).ok()
+    }
+    let stream = match supported.sample_format() {
+        SampleFormat::F32 => build::<f32>(&device, &config, ch, rate, shared, status),
+        SampleFormat::I16 => build::<i16>(&device, &config, ch, rate, shared, status),
+        SampleFormat::U16 => build::<u16>(&device, &config, ch, rate, shared, status),
+        SampleFormat::I32 => build::<i32>(&device, &config, ch, rate, shared, status),
+        _ => None,
+    }?;
+    stream.play().ok()?;
+    Some(stream)
+}
+
+impl Audio {
+    fn new() -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let capture = Arc::new(AtomicBool::new(false));
+        let lease = Arc::new(Mutex::new(None::<Instant>));
+        let input = Arc::new(AtomicU8::new(0));
+        let output = Arc::new(AtomicU8::new(0));
+        let (send, captured) = mpsc::sync_channel::<Capture>(8);
+        let (wire, heard) = mpsc::sync_channel::<Encoded>(8);
+        let (play, inbound) = mpsc::sync_channel::<Play>(32);
+        let (stopped, gate, active, ins, outs) = (stop.clone(), capture.clone(), lease.clone(), input.clone(), output.clone());
+        let worker = thread::Builder::new().name("sixm-voice".into()).spawn(move || {
+            let mixer = Arc::new(Mutex::new(Mixer::default()));
+            let _out = speakers(mixer.clone(), outs.clone());
+            outs.store(if _out.is_some() { 1 } else { 2 }, Ordering::Release);
+            let mut stream = None;
+            let mut attempted = false;
+            let mut codec = None;
+            let mut decoders = Decoders::default();
+            let mut mic_level = VoiceLevel::default();
+            let mut capture_filter = CaptureFilter::default();
+            while !stopped.load(Ordering::Acquire) {
+                let now = Instant::now();
+                let wanted = active.lock().ok().and_then(|lease| *lease).is_some_and(|until| now <= until);
+                if wanted && !attempted {
+                    attempted = true;
+                    codec = OpusEncoder::new(RATE as i32, 1, Application::Voip).ok();
+                    if let Some(c) = &mut codec { c.bitrate_bps = 24_000; }
+                    mic_level = VoiceLevel::default();
+                    capture_filter = CaptureFilter::default();
+                    gate.store(true, Ordering::Release);
+                    stream = mic(send.clone(), gate.clone(), ins.clone());
+                    if stream.is_some() { MIC_OPENED.fetch_add(1, Ordering::Relaxed); }
+                    else { MIC_ERRORS.fetch_add(1, Ordering::Relaxed); }
+                    ins.store(if stream.is_some() { 1 } else { 2 }, Ordering::Release);
+                } else if wanted && stream.is_some() {
+                    gate.store(true, Ordering::Release);
+                } else if !wanted && attempted {
+                    gate.store(false, Ordering::Release);
+                    drop(stream.take());
+                    attempted = false;
+                    ins.store(0, Ordering::Release);
+                }
+                for (at, frame) in captured.try_iter().take(8) {
+                    if wanted && now.saturating_duration_since(at) <= HOLD {
+                        let mut pcm = capture_filter.process(frame, NOISE_SUPPRESSION.load(Ordering::Relaxed), MIC_GAIN.load(Ordering::Relaxed));
+                        mic_level.frame(&mut pcm);
+                        let enc = if crate::resources::wideband_voice() { codec.as_mut() } else { None };
+                        let _ = wire.try_send((at, encode_frame(&pcm, enc)));
+                    }
+                }
+                for (id, seq, frame, at) in inbound.try_iter().take(8) {
+                    if now.saturating_duration_since(at) <= STALE
+                        && let Some(pcm) = decoders.frame(id,seq,&frame,now)
+                        && let Ok(mut mix) = mixer.lock() {
+                        mix.push_pcm(id,seq,at,pcm,now);
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            gate.store(false, Ordering::Release);
+        })?;
+        Ok(Self { stop, capture, lease, input, output, play, heard, announced:false, worker })
+    }
+}
+
+fn load_preferences(data: &Path) -> io::Result<Preferences> {
+    match std::fs::read(data.join(PREF_FILE)) {
+        Ok(bytes) => {
+            let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            decode(&v).ok_or_else(||io::Error::new(ErrorKind::InvalidData,"invalid voice settings"))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            Ok(Preferences { enabled: !data.join(OFF_FILE).try_exists()?, ..Preferences::default() })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn save_preferences(data: &Path, p: Preferences) -> io::Result<()> {
+    std::fs::create_dir_all(data)?;
+    let staging = data.join(format!("voice-settings-{}.tmp", std::process::id()));
+    std::fs::write(&staging, serde_json::to_vec(&encode(p)).map_err(io::Error::other)?)?;
+    std::fs::rename(&staging, data.join(PREF_FILE))
+}
+
+pub fn start(m: &Mod) {
+    let p = load_preferences(&m.data_dir()).unwrap_or_else(|err| {
+        m.log(&format!("SixM voice: could not read preference; starting disabled: {err}"));
+        Preferences { enabled:false, ..Preferences::default() }
+    });
+    apply(p);
+}
+
+pub fn stop() {
+    let old = AUDIO.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(a) = old {
+        a.capture.store(false, Ordering::Release);
+        a.stop.store(true, Ordering::Release);
+        let _ = a.worker.join();
+    }
+}
+
+pub fn tick(m: &Mod, client: Option<&Client>) {
+    let mut guard = DIAG.lock().unwrap_or_else(|e| e.into_inner());
+    let diagnostic = guard.as_mut();
+    match diagnostic {
+        Some(d) => {
+            let now = Instant::now();
+            let output = voice_tick(m, client, Some(&mut d.ticks));
+            if let Some(line) = d.report(now, client.is_some_and(Client::joined), output) {
+                m.log(&line);
+                if let Some(c) = client.filter(|c| c.joined()) {
+                    c.emit("sixm:stats", vec![line.into()]);
+                }
+            }
+            if now >= d.until { *guard = None; }
+        }
+        None => { drop(guard); voice_tick(m, client, None); }
+    }
+}
+
+fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCounts>) -> u8 {
+    let Some(c) = client.filter(|c| ENABLED.load(Ordering::Acquire) && c.joined() && crate::resources::voice_running()) else {
+        if let Some(c) = client { drop(c.take_voice()); }
+        stop();
+        return 0;
+    };
+    let now = Instant::now();
+    let key = m.key_down(vk::key('N'));
+    let front = key && crate::controller::foreground();
+    let want = front && !crate::console::is_open()
+        && !crate::resources::holding_input() && !crate::menu::is_open() && !crate::nui::captures_game_input();
+    if let Some(d) = counts.as_deref_mut() {
+        d.key += u32::from(key);
+        d.focus_block += u32::from(key && !front);
+        d.ui_block += u32::from(front && !want);
+        d.talk += u32::from(want);
+    }
+    let mut lock = AUDIO.lock().unwrap_or_else(|e| e.into_inner());
+    if lock.is_none() {
+        match Audio::new() {
+            Ok(a) => *lock = Some(a),
+            Err(_) => { ENABLED.store(false, Ordering::Release); m.log("SixM voice: no audio worker available"); return 2; }
+        }
+    }
+    let Some(a) = lock.as_mut() else { return 0 };
+    if crate::resources::wideband_voice() && !a.announced {
+        c.emit("sixm:voice:wideband", Vec::new());
+        a.announced = true;
+    }
+    if !want { a.capture.store(false, Ordering::Release); }
+    if let Ok(mut lease) = a.lease.lock() { *lease = want.then_some(now + HOLD); }
+    for (at, frame) in a.heard.try_iter().take(8) {
+        if want && now.saturating_duration_since(at) <= HOLD {
+            if let Some(d) = counts.as_deref_mut() {
+                d.tx += 1;
+                d.signal += u32::from(frame[1..WIRE].iter().any(|x| x.abs_diff(128) > 10));
+            }
+            c.send_voice(SEQ.fetch_add(1, Ordering::Relaxed), frame);
+        }
+    }
+    let muted = MUTED.lock().unwrap_or_else(|e| e.into_inner());
+    for frame in c.take_voice() {
+        let is_muted = muted.as_ref().is_some_and(|m| m.contains(&frame.0));
+        let queued = !is_muted && a.play.try_send(frame).is_ok();
+        if let Some(d) = counts.as_deref_mut() {
+            d.rx += 1;
+            d.muted += u32::from(is_muted);
+            d.queued += u32::from(queued);
+        }
+    }
+    a.output.load(Ordering::Acquire)
+}
+
+pub fn command(m: &Mod, arg: Option<&str>, id: Option<&str>) -> Result<String, String> {
+    match arg {
+        Some("diag") => {
+            *DIAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Diagnostic::new(Instant::now()));
+            Ok("Voice test runs for 30 seconds. Counts go to the server log, not audio. Close F8, then hold N and speak.".into())
+        }
+        Some("on") => {
+            let p = Preferences { enabled:true, ..preferences() };
+            apply(p);
+            match save_preferences(&m.data_dir(), p) {
+                Ok(()) => Ok("Proximity voice on. Close F8 and hold N to talk.".into()),
+                Err(err) => Err(format!("Voice on for this session, but could not save the preference: {err}")),
+            }
+        }
+        Some("off") => {
+            let p = Preferences { enabled:false, ..preferences() };
+            apply(p);
+            stop();
+            match save_preferences(&m.data_dir(), p) {
+                Ok(()) => Ok("Voice off. This setting is saved.".into()),
+                Err(err) => Err(format!("Voice off for this session, but could not save the preference: {err}")),
+            }
+        }
+        Some(op @ ("mute" | "unmute")) => {
+            let id: u32 = id.and_then(|s| s.trim_start_matches('#').parse().ok()).ok_or("voice mute/unmute <player ID>")?;
+            let mut muted = MUTED.lock().unwrap_or_else(|e| e.into_inner());
+            let muted = muted.get_or_insert_with(HashSet::new);
+            if op == "mute" { muted.insert(id); } else { muted.remove(&id); }
+            Ok(format!("Player #{id} voice {}", if op == "mute" { "muted" } else { "unmuted" }))
+        }
+        None | Some("status") => {
+            let lock = AUDIO.lock().unwrap_or_else(|e| e.into_inner());
+            let device = |n| match n { 1 => "ready", 2 => "unavailable", _ => "idle" };
+            Ok(lock.as_ref().map_or_else(|| if ENABLED.load(Ordering::Acquire) { "Voice enabled; join a server to use it.".into() }
+                else { "Voice off. Use voice on, then hold N.".into() }, |a| format!(
+                "Voice on (nearby). Mic: {}; output: {}. Hold N to talk.",
+                device(a.input.load(Ordering::Acquire)), device(a.output.load(Ordering::Acquire)))))
+        }
+        _ => Err("voice [on|off|status|diag|mute <id>|unmute <id>]".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn diagnostic_reports_window_deltas() {
+        let now = Instant::now();
+        let mut d = Diagnostic::new(now);
+        d.ticks.key = 17;
+        d.ticks.ui_block = 7;
+        d.ticks.talk = 10;
+        d.ticks.tx = 5;
+        assert!(d.report(now, true, 1).is_none());
+        let line = d.report(now + DIAG_INTERVAL, true, 1).unwrap();
+        assert!(line.starts_with("ev=voice_diag "));
+        for expected in ["joined=1", "key=17", "ui_block=7", "talk=10", "tx=5", "speaker=1"] {
+            assert!(line.split_whitespace().any(|field| field == expected), "{line}");
+        }
+        let line = d.report(now + DIAG_INTERVAL * 2, false, 0).unwrap();
+        assert!(line.split_whitespace().any(|field| field == "key=0"));
+    }
+
+    #[test]
+    fn voice_defaults_on_and_remembers_explicit_opt_out() -> io::Result<()> {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sixm-voice-{}-{nonce}", std::process::id()));
+        assert_eq!(load_preferences(&dir)?, Preferences::default());
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(OFF_FILE), b"legacy")?;
+        assert!(!load_preferences(&dir)?.enabled);
+        let p = Preferences { enabled:true, noise_suppression:false, mic:325, output:175 };
+        save_preferences(&dir, p)?;
+        assert_eq!(load_preferences(&dir)?, p);
+        save_preferences(&dir, Preferences { enabled:false, ..p })?;
+        assert!(!load_preferences(&dir)?.enabled);
+        std::fs::remove_file(dir.join(OFF_FILE))?;
+        std::fs::remove_file(dir.join(PREF_FILE))?;
+        std::fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn gain_raises_dialogue_but_bounds_peaks_and_keeps_silence() {
+        assert!(decode(&serde_json::json!({"enabled":true,"mic":425,"output":150})).is_none());
+        assert!(decode(&serde_json::json!({"enabled":true,"mic":250,"output":-1})).is_none());
+        assert!((boosted(0.05, 250) - 0.125).abs() < 0.0001);
+        assert_eq!(boosted(0.0, 400), 0.0);
+        assert_eq!(boosted(0.7, 0), 0.0);
+        assert!(boosted(1.0, 400) < 0.98);
+        assert!(boosted(-1.0, 400) > -0.98);
+        assert!(boosted(0.9, 400) > boosted(0.8, 400));
+    }
+
+    #[test]
+    fn exact_20ms_companded_frames_fit_the_relay() {
+        let mut enc = Resampler::new();
+        let mut frames = Vec::new();
+        for _ in 0..960 { if let Some(frame) = enc.push(0.3, 48000) { frames.push(frame); } }
+        assert_eq!(frames.len(), 1);
+        let pcm = CaptureFilter::default().process(frames[0], false, 100);
+        let bytes=encode_frame(&pcm,None);
+        assert_eq!(bytes[0], MARKER);
+        assert_eq!(bytes.len(), WIRE);
+        assert_eq!(expand(compand(0.0)), 0.0);
+        assert!(bytes[1] > 128);
+        assert!(WIRE < 400);
+    }
+
+    #[test]
+    fn capture_keeps_cadence_at_common_device_rates() {
+        for rate in [8000, 16000, 44100, 48000, 96000] {
+            let mut capture = Resampler::new();
+            let frames = (0..(rate / 5)).filter_map(|_| capture.push(0.0, rate)).count();
+            assert_eq!(frames, 10, "device rate {rate}");
+        }
+    }
+
+    #[test]
+    fn legacy_preferences_enable_suppression_without_changing_levels() {
+        let old = serde_json::json!({"enabled": false, "mic": 400, "output": 125});
+        assert_eq!(decode(&old), Some(Preferences {
+            enabled: false, noise_suppression: true, mic: 400, output: 125
+        }));
+    }
+
+    #[test]
+    fn suppression_reduces_background_before_mic_boost() {
+        let mut seed = 12345_u32;
+        let mut total_clean = 0.0_f32;
+        let mut total_raw = 0.0_f32;
+        let (mut denoise, mut bypass) = (CaptureFilter::default(), CaptureFilter::default());
+        for frame_no in 0..75 {
+            let noise = std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as f32 / u32::MAX as f32 - 0.5) * 0.025
+            });
+            let clean = denoise.process(noise, true, 250);
+            let raw = bypass.process(noise, false, 250);
+            assert!(clean.iter().all(|x| x.is_finite()));
+            if frame_no >= 25 {
+                total_clean += clean.iter().map(|x| x*x).sum::<f32>();
+                total_raw += raw.iter().map(|x| x*x).sum::<f32>();
+            }
+        }
+        // Require at least 5 dB of suppression, without aiming for silent gaps.
+        assert!(total_clean < total_raw * 0.316, "{total_clean} vs {total_raw}");
+    }
+
+    #[test]
+    fn codec_roundtrip_and_legacy_compatibility() {
+        let mut codec=OpusEncoder::new(RATE as i32,1,Application::Voip).unwrap();
+        codec.bitrate_bps=24_000;
+        let pcm:Pcm=std::array::from_fn(|i| 0.1*(i as f32*0.23).sin());
+        let mut decoder=Decoders::default();
+        let now=Instant::now();
+        let mut decoded=[0.0; SAMPLES];
+        for seq in 1..6 {
+            let frame=encode_frame(&pcm,Some(&mut codec));
+            let (legacy, packet)=voice_extension(&frame).unwrap();
+            assert_eq!(legacy,encode_frame(&pcm,None));
+            assert!(!packet.is_empty() && frame.len() <= larp_net::proto::MAX_VOICE);
+            decoded=decoder.frame(1,seq,&frame,now).unwrap();
+        }
+        assert!(decoded.iter().any(|x| x.abs()>0.05));
+        assert!(decoder.0[&1].2 == Some(5));
+    }
+
+    #[test]
+    fn receiver_levels_quiet_remote_voice_before_playback() {
+        let now = Instant::now();
+        let mut mix = Mixer::default();
+        let mut data = [compand(0.007); WIRE]; data[0] = MARKER;
+        for seq in 1..10 {
+            mix.push(1, seq, now, &data, now);
+        }
+        assert!(mix.next(now) > 0.065);
+        let quiet_gain = mix.0[&1].level.gain;
+        let mut loud = [compand(0.65); WIRE]; loud[0] = MARKER;
+        mix.push(2, 1, now, &loud, now);
+        assert_eq!(mix.0[&1].level.gain, quiet_gain);
+        assert_eq!(mix.0[&2].level.gain, 1.0);
+    }
+
+    #[test]
+    fn receiver_does_not_amplify_hiss_or_inherit_gain_on_peaks() {
+        let mut level = VoiceLevel { gain:16.0 };
+        let mut silence = [0.0; SAMPLES];
+        level.frame(&mut silence);
+        assert_eq!(silence, [0.0; SAMPLES]);
+        let mut noise = [0.0005; SAMPLES];
+        level.frame(&mut noise);
+        assert_eq!(noise, [0.0005; SAMPLES]);
+        let mut loud = [0.7; SAMPLES];
+        level.frame(&mut loud);
+        assert_eq!(loud, [0.7; SAMPLES]);
+        assert!(boosted(loud[0], 200) < 0.98);
+    }
+
+    #[test]
+    fn mixer_disregards_late_duplicate_and_unrecognized_voice_frames() {
+        let mut mix = Mixer::default();
+        let now = Instant::now();
+        let mut data = [compand(0.5); WIRE]; data[0] = MARKER;
+        mix.push(1, 1, now, &data, now);
+        mix.push(1, 1, now, &data, now);
+        mix.push(2, 1, now, &data[1..], now);
+        assert_eq!(mix.0.len(), 1);
+        assert_eq!(mix.0[&1].samples.len(), SAMPLES);
+        assert_eq!(mix.next(now), 0.0);
+        mix.push(1, 2, now, &data, now);
+        assert!(mix.next(now) > 0.3);
+        assert_eq!(mix.next(now + STALE + Duration::from_millis(1)), 0.0);
+    }
+}

@@ -12,6 +12,8 @@
 //! The transport is QUIC (quinn): a server makes itself a certificate at each
 //! start and clients take it as it is ([`tls`]).
 
+#[allow(dead_code)]
+mod ambient_registry;
 pub mod client;
 pub mod identity;
 pub mod list;
@@ -22,7 +24,7 @@ pub mod tls;
 
 pub use client::{Client, Event, HISTORY, View};
 pub use identity::Identity;
-pub use proto::{Bundle, MAX_POSE, EntityRef, Impact, ImpactKind, NO_SEAT, PARKED_TAG, ResourceRef, NetObject, ObjectKind, PlayerInfo, PlayerState, World, flags};
+pub use proto::{Bundle, MAX_POSE, EntityRef, Impact, ImpactKind, NO_SEAT, PARKED_TAG, ResourceRef, NetObject, VehiclePaint, ObjectKind, PlayerInfo, PlayerState, World, flags};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -198,11 +200,35 @@ mod tests {
         let (a, near, far) = (join("a", 0.0), join("near", 10.0), join("far", 100.0));
         // Their places reach the server.
         wait_for(&a, |v| v.states.len() == 2);
+        let handle = server.handle();
+        a.send_voice(900, vec![1, 2, 3]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(near.take_voice().is_empty(), "relay defaults off");
+        assert!(server::VoicePolicy::new(30.0, 8.0, 60.0).is_none());
+        handle.set_voice_policy(server::VoicePolicy::new(8.0, 30.0, 60.0));
+        assert_eq!(handle.set_voice_mode(a.view().id.unwrap(), 0), Some(8.0));
+        a.send_voice(901, vec![1, 2, 3]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(near.take_voice().is_empty(), "10 m peer outside whisper range");
+        assert_eq!(handle.set_voice_mode(a.view().id.unwrap(), 1), Some(30.0));
         a.send_voice(1, vec![1, 2, 3]);
         let heard = wait_for(&near, |v| !v.voice.is_empty());
         assert_eq!(heard.voice.len(), 1);
         assert_eq!((heard.voice[0].0, heard.voice[0].1, &heard.voice[0].2[..]), (a.view().id.unwrap(), 1, &[1u8, 2, 3][..]));
         assert_eq!(near.take_voice().len(), 1);
+        let mut dual = vec![128; proto::LEGACY_VOICE_LEN];
+        dual[0] = proto::LEGACY_VOICE_MARKER;
+        dual.extend([proto::OPUS_VOICE_MARKER, 50, 60]);
+        a.send_voice(2001, dual.clone());
+        let heard = wait_for(&near, |v| !v.voice.is_empty());
+        assert_eq!(&heard.voice[0].2[..], &dual[..proto::LEGACY_VOICE_LEN]);
+        near.take_voice();
+        near.emit("sixm:voice:wideband", Vec::new());
+        std::thread::sleep(Duration::from_millis(200));
+        a.send_voice(2002, dual.clone());
+        let heard = wait_for(&near, |v| !v.voice.is_empty());
+        assert_eq!(&heard.voice[0].2[..], dual.as_slice());
+        near.take_voice();
         std::thread::sleep(Duration::from_millis(1100));
         for seq in 2..202 {
             a.send_voice(seq, vec![0; 70]);
@@ -211,6 +237,11 @@ mod tests {
         let got = near.take_voice().len();
         assert!(got > 0 && got <= 120, "{got} of a flood got through");
         assert!(far.take_voice().is_empty() && a.take_voice().is_empty());
+        handle.set_voice_policy(None);
+        assert_eq!(handle.set_voice_mode(a.view().id.unwrap(), 2), None);
+        a.send_voice(902, vec![1, 2, 3]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(near.take_voice().is_empty(), "stop silences connected clients");
         drop(server);
     }
 
@@ -751,6 +782,26 @@ mod tests {
     }
 
     #[test]
+    fn manual_vehicle_paint_relays_and_replays_to_late_joiner() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let a = join("Paint owner");
+        let b = join("Paint observer");
+        let owner = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        wait_for(&a, |v| v.players.len() == 1);
+        a.spawn_object(ObjectKind::Vehicle, 0x3d45, [0.0; 3], 0.0);
+        let car = wait_for(&b, |v| !v.objects.is_empty()).objects.into_values().next().unwrap();
+        assert_eq!(car.owner, owner);
+        let paint = VehiclePaint { kit: 42, slots: [10, 11, 12, 13] };
+        a.vehicle_paint(car.id, car.paint_epoch.unwrap(), car.model, paint);
+        assert_eq!(wait_for(&b, |v| v.objects.get(&car.id).is_some_and(|o| o.paint == Some(paint)))
+            .objects[&car.id].paint, Some(paint));
+        let c = join("Late paint observer");
+        assert_eq!(wait_for(&c, |v| v.objects.get(&car.id).is_some_and(|o| o.paint == Some(paint)))
+            .objects[&car.id].paint, Some(paint));
+    }
+
+    #[test]
     fn observer_follows_new_object_owner_even_when_its_sender_sequence_is_lower() {
         let (_rt, _server, addr) = serve();
         let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
@@ -768,6 +819,8 @@ mod tests {
             assert_eq!(v.object_states[&o.id].0.pos,pos(x)); v.object_states[&o.id].0.seq
         };
         move_car(&a,90_000,2.); let old=saw(2.);
+        b.send_state(PlayerState{seq:2,seat:-1,seat_parent:o.id,vehicle:o.model,pos:pos(2.),flags:flags::DRIVER|flags::IN_VEHICLE,..Default::default()});
+        assert_eq!(wait_for(&c,|v|v.states.get(&ib).is_some_and(|s|s.0.seat_parent==o.id)).states[&ib].0.seat_parent,o.id);
         b.take(o.id);
         assert_eq!(wait_for(&c,|v|v.objects[&o.id].owner==ib).objects[&o.id].owner,ib);
         move_car(&b,2,3.); assert_eq!(saw(3.),old.wrapping_add(1));
@@ -775,6 +828,312 @@ mod tests {
         move_car(&b,1,6.);      // reordered new-owner state
         move_car(&b,3,4.); assert_eq!(saw(4.),old.wrapping_add(2));
         assert!(c.view().object_history[&o.id].iter().all(|(s,_)| s.pos!=pos(5.) && s.pos!=pos(6.)));
+    }
+
+    #[test]
+    fn corrected_passenger_pose_and_distant_driver_cannot_transfer_vehicle() {
+        let (_rt,_server,addr)=serve();
+        let join=|n|Client::connect(&addr,n,Identity::generate().unwrap()).unwrap();
+        let (a,b,c)=(join("owner"),join("rider"),join("witness"));
+        let aid=wait_for(&a,|v|v.players.len()==2).id.unwrap();
+        let bid=b.view().id.unwrap();
+        a.spawn_object(ObjectKind::Vehicle,99,[0.;3],0.);
+        let car=wait_for(&c,|v|!v.objects.is_empty()).objects.into_values().next().unwrap();
+        a.send_object_state(car.id,PlayerState{seq:1,..Default::default()});
+        assert!(wait_for(&c,|v|v.object_states.contains_key(&car.id)).object_states.contains_key(&car.id));
+        let rider=PlayerState{seq:1,seat:0,seat_parent:car.id,vehicle:99,flags:flags::IN_VEHICLE,..Default::default()};
+        let sample=|s:PlayerState|{
+            b.send_state(s);
+            let v=wait_for(&c,|v|v.states.get(&bid).is_some_and(|p|p.0.seq==s.seq));
+            assert_eq!(v.states[&bid].0.seq,s.seq); v.states[&bid].0
+        };
+        let rejected=|count|{
+            b.take(car.id);
+            // Reliable command from the same sender is the ordering barrier.
+            b.spawn_object(ObjectKind::Vehicle,101,[0.;3],0.);
+            let v=wait_for(&c,|v|v.objects.len()==count);
+            assert_eq!(v.objects.len(),count); assert_eq!(v.objects[&car.id].owner,aid);
+        };
+        assert_eq!(sample(rider).seat_parent,car.id);
+        let divergent=PlayerState{seq:2,pos:[41.,0.,0.],..rider};
+        assert_eq!(sample(divergent).pos,[0.;3]); // Interest follows owner, not physical proof.
+        rejected(2);
+        let driver=PlayerState{seq:3,seat:-1,flags:flags::IN_VEHICLE|flags::DRIVER,..divergent};
+        assert_eq!(sample(driver).seat_parent,car.id);
+        rejected(3); // Seat alone also insufficient: raw position still 41m distant.
+        sample(PlayerState{seq:4,pos:[2.,0.,0.],..driver});
+        b.take(car.id);
+        assert_eq!(wait_for(&c,|v|v.objects[&car.id].owner==bid).objects[&car.id].owner,bid);
+    }
+
+    #[test]
+    fn active_driver_keeps_vehicle_against_repeated_takes_until_exit() {
+        let (_rt,_server,addr)=serve();
+        let join=|n| Client::connect(&addr,n,Identity::generate().unwrap()).unwrap();
+        let (a,b,c)=(join("owner"),join("challenger"),join("observer"));
+        let aid=wait_for(&a,|v|v.players.len()==2).id.unwrap();
+        let bid=b.view().id.unwrap();
+        a.spawn_object(ObjectKind::Vehicle,99,[0.;3],0.);
+        let car=wait_for(&c,|v|!v.objects.is_empty()).objects.into_values().next().unwrap();
+        let driving=PlayerState{seq:1,seat:-1,vehicle:99,seat_parent:car.id,
+            flags:flags::DRIVER|flags::IN_VEHICLE,..Default::default()};
+        a.send_state(driving);
+        b.send_state(driving);
+        let v=wait_for(&c,|v|[aid,bid].iter().all(|id|v.states.get(id).is_some_and(|(s,_)|s.seat_parent==car.id)));
+        assert_eq!(v.objects[&car.id].owner,aid);
+        // One unresolved snapshot must not release an active owner.
+        a.send_state(PlayerState{seq:2,seat_parent:u32::MAX,..driving});
+        assert_eq!(wait_for(&c,|v|v.states[&aid].0.seq==2).states[&aid].0.seat_parent,u32::MAX);
+        for _ in 0..4 {b.take(car.id);a.take(car.id);}
+        // A reliable command on B's same ordered stream is the processing barrier.
+        b.spawn_object(ObjectKind::Vehicle,100,[0.;3],0.);
+        let v=wait_for(&c,|v|v.objects.len()==2);
+        assert_eq!(v.objects[&car.id].owner,aid);
+        a.send_state(PlayerState{seq:3,..Default::default()});
+        assert_eq!(wait_for(&c,|v|v.states[&aid].0.seq==3).states[&aid].0.seat_parent,0);
+        b.take(car.id);
+        assert_eq!(wait_for(&c,|v|v.objects[&car.id].owner==bid).objects[&car.id].owner,bid);
+    }
+
+    #[test]
+    fn seated_passenger_relay_tracks_car_past_two_hundred_metres_and_survives_invalid_parent() {
+        let (_rt, _server, addr)=serve();
+        let join=|name| Client::connect(&addr,name,Identity::generate().unwrap()).unwrap();
+        let (driver,rider,observer)=(join("driver"),join("rider"),join("observer"));
+        let rid=wait_for(&rider,|v|v.players.len()==2).id.unwrap();
+        driver.spawn_object(ObjectKind::Vehicle,99,[0.;3],0.);
+        let car=wait_for(&observer,|v|!v.objects.is_empty()).objects.into_values().next().unwrap();
+        let ride=|seq,parent,x|rider.send_state(PlayerState{seq,seat:0,vehicle:99,seat_parent:parent,
+            pos:[x,0.,0.],flags:flags::IN_VEHICLE,..Default::default()});
+        let seen=|seq|wait_for(&observer,|v|v.states.get(&rid).is_some_and(|(s,_)|s.seq==seq)).states[&rid].0;
+        ride(1,car.id,0.); assert_eq!(seen(1).seat_parent,car.id);
+        driver.send_object_state(car.id,PlayerState{seq:1,pos:[205.,0.,0.],..Default::default()});
+        assert_eq!(wait_for(&observer,|v|v.object_states.contains_key(&car.id)).object_states[&car.id].0.pos[0],205.);
+        ride(2,car.id,0.); assert_eq!(seen(2).pos[0],205.);
+        // The next move puts the rider's last interest centre >400m from the owner.
+        // Object packets (unlike players) have no periodic far broadcast.
+        let observer_id=observer.view().id.unwrap();
+        observer.send_state(PlayerState{seq:1,pos:[350.,0.,0.],..Default::default()});
+        assert_eq!(wait_for(&driver,|v|v.states.contains_key(&observer_id)).states[&observer_id].0.pos[0],350.);
+        driver.send_object_state(car.id,PlayerState{seq:2,pos:[615.,0.,0.],..Default::default()});
+        assert_eq!(wait_for(&observer,|v|v.object_states[&car.id].0.pos[0]==615.).object_states[&car.id].0.pos[0],615.);
+        // No intervening rider report: the exact seat subscription itself
+        // must deliver the frame even when its old centre is out of range.
+        assert_eq!(wait_for(&rider,|v|v.object_states.get(&car.id).is_some_and(|(s,_)|s.pos[0]==615.)).object_states[&car.id].0.pos[0],615.);
+        ride(3,car.id,0.); assert_eq!(seen(3).pos[0],615.);
+        driver.send_object_state(car.id,PlayerState{seq:3,pos:[616.,0.,0.],..Default::default()});
+        assert_eq!(wait_for(&rider,|v|v.object_states.get(&car.id).is_some_and(|(s,_)|s.pos[0]==616.)).object_states[&car.id].0.pos[0],616.);
+        ride(4,car.id+1,11.); let unresolved=seen(4);
+        assert_eq!((unresolved.seat_parent,unresolved.pos[0]),(proto::UNRESOLVED_SEAT_PARENT,11.));
+        rider.send_state(PlayerState{seq:5,pos:[12.,0.,0.],..Default::default()});
+        assert_eq!(seen(5).seat_parent,0);
+        driver.send_object_state(car.id,PlayerState{seq:4,pos:[617.,0.,0.],..Default::default()});
+        assert_eq!(wait_for(&observer,|v|v.object_states.get(&car.id).is_some_and(|(s,_)|s.pos[0]==617.)).object_states[&car.id].0.pos[0],617.);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(rider.view().object_states[&car.id].0.pos[0],616.);
+    }
+
+    #[test]
+    fn enrolled_street_vehicle_is_singleton_and_legacy_observers_never_get_a_second_car() {
+        let (_rt, server, addr)=serve();
+        let join=|name|Client::connect(&addr,name,Identity::generate().unwrap()).unwrap();
+        let old=|name|Client::connect_caps(&addr,name,Identity::generate().unwrap(),None,Some(true),false).unwrap();
+        let (driver,observer,legacy)=(join("driver"),join("observer"),old("legacy"));
+        let dv=wait_for(&driver,|v|v.players.len()==2); let did=dv.id.unwrap(); let session=dv.street_session.unwrap();
+        assert_eq!(legacy.enrollment_session(),None);
+        driver.enroll_street(session,1,99,[0.;3],0.);
+        let grant=wait_for(&driver,|v|!v.objects.is_empty()).objects.into_values().next().unwrap();
+        driver.enroll_street(session,1,99,[0.;3],0.);
+        let early=join("earlyjoin"); assert!(wait_for(&early,|v|v.id.is_some()).objects.is_empty());
+        assert!(observer.view().objects.is_empty()); assert!(legacy.view().objects.is_empty());
+        let sample=PlayerState{seq:1,vehicle:99,seat:-1,seat_parent:grant.id,flags:flags::IN_VEHICLE|flags::DRIVER,..Default::default()};
+        driver.send_object_state(grant.id,sample); driver.send_state(sample);
+        let v=wait_for(&observer,|v|v.objects.contains_key(&grant.id)); assert_eq!(v.objects.len(),1);
+        assert_eq!(v.objects[&grant.id].street,Some((did,session,1)));
+        assert!(wait_for(&early,|v|v.objects.contains_key(&grant.id)).objects.contains_key(&grant.id));
+        assert!(wait_for(&legacy,|v|v.states.contains_key(&did)).objects.is_empty()); assert!(legacy.view().object_states.is_empty());
+        let modern_late=join("latemodern"); let modern=wait_for(&modern_late,|v|v.id.is_some());
+        assert_eq!(modern.objects[&grant.id].street,Some((did,session,1)));
+        let late=old("latelegacy"); let lv=wait_for(&late,|v|v.id.is_some());assert!(lv.objects.is_empty());
+        let lid=lv.id.unwrap();server.handle().set_zone(lid,1);server.handle().set_zone(lid,0);
+        driver.send_state(PlayerState{seq:2,..sample});assert!(wait_for(&late,|v|v.states.get(&did).is_some_and(|s|s.0.seq==2)).objects.is_empty());
+        driver.remove_object(grant.id);assert!(wait_for(&observer,|v|v.objects.is_empty()).objects.is_empty());
+        driver.enroll_street(session,1,99,[0.;3],0.);
+        assert_eq!(wait_for(&driver,|v|v.street_denied==Some(1)).street_denied,Some(1));assert!(driver.view().objects.is_empty());
+    }
+    /// Headless end-to-end transport smoke test: no game or public server.
+    /// This proves identity and delivered moves, not native vehicle physics.
+    #[test]
+    fn traffic_replay_observers_share_same_cars_over_350_metres() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "replay-source", Identity::generate().unwrap()).unwrap();
+        let aid = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        let b = Client::connect(&addr, "replay-left", Identity::generate().unwrap()).unwrap();
+        let c = Client::connect(&addr, "replay-right", Identity::generate().unwrap()).unwrap();
+        for observer in [&b, &c] {
+            assert!(wait_for(observer, |v| v.id.is_some()).id.is_some());
+        }
+        for (peer, x) in [(&a, 0.0), (&b, -1.0), (&c, 1.0)] {
+            peer.send_state(PlayerState { seq: 1, pos: [x, 0.0, 0.0], ..PlayerState::default() });
+        }
+        for observer in [&b, &c] {
+            assert_eq!(wait_for(observer, |v| v.population_leader == Some(aid)).population_leader, Some(aid));
+        }
+        a.share(ObjectKind::Ped, 99, [0.0, 1.0, 0.0], 0.0, 1);
+        a.share(ObjectKind::Vehicle, 77, [-8.0, 1.0, 0.0], 0.0, crate::proto::PARKED_TAG | 2);
+        let initial = wait_for(&b, |v| v.objects.len() == 2);
+        let moving = initial.objects.values().find(|o| o.kind == ObjectKind::Ped).unwrap().id;
+        let parked = initial.objects.values().find(|o| o.kind == ObjectKind::Vehicle).unwrap().id;
+        assert_ne!(moving, parked);
+        a.send_object_state(parked, PlayerState { seq: 1, pos: [-8.0, 1.0, 0.0], vehicle: 77, ..PlayerState::default() });
+        for seq in 1..=36 {
+            // Follow the same source through a turn and stop across 350m.
+            let y = (seq-1) as f32 * 10.0;
+            let x = if seq < 20 { 0.0 } else { (seq-20) as f32 * 1.25 };
+            let (speed, vx) = if seq == 36 { (0.0, 0.0) } else if seq < 20 { (14.0, 0.0) } else { (14.0, 1.75) };
+            for (peer, offset) in [(&a, 0.0), (&b, -1.0), (&c, 1.0)] {
+                peer.send_state(PlayerState { seq: seq+1, pos: [x+offset, y, 0.0], ..PlayerState::default() });
+            }
+            let s = PlayerState { seq, time: seq*720, pos: [x,y,0.0], speed, seat: -1, vehicle: 77,
+                flags: flags::IN_VEHICLE|flags::DRIVER, velocity: [vx,speed,0.0], ..PlayerState::default() };
+            for _ in 0..2 {
+                a.send_object_state(moving, s);
+            }
+            for observer in [&b, &c] {
+                let v = wait_for(observer, |v| v.object_states.get(&moving).is_some_and(|(q,_)| q.time == s.time));
+                assert_eq!(v.objects.len(), 2);
+                assert_eq!(v.objects[&moving].owner, aid);
+                assert_eq!(v.objects[&parked].pos, [-8.0,1.0,0.0]);
+                let received = &v.object_states[&moving].0;
+                assert_eq!(received.time, s.time);
+                assert_eq!(received.pos, s.pos);
+                assert_eq!(received.velocity, s.velocity);
+                assert_eq!(received.speed, s.speed);
+            }
+        }
+        a.remove_object(moving);
+        for observer in [&b, &c] {
+            let v = wait_for(observer, |v| !v.objects.contains_key(&moving));
+            assert_eq!(v.objects.keys().copied().collect::<Vec<_>>(), vec![parked]);
+            assert!(!v.object_history.contains_key(&moving));
+        }
+    }
+
+    #[test]
+    fn overlapping_follower_does_not_publish_an_independent_ambient_population() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "population-source", Identity::generate().unwrap()).unwrap();
+        let aid = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        let b = Client::connect(&addr, "population-follower", Identity::generate().unwrap()).unwrap();
+        let bid = wait_for(&b, |v| v.id.is_some()).id.unwrap();
+        a.send_state(PlayerState { seq: 1, pos: [0.0, 0.0, 0.0], ..Default::default() });
+        b.send_state(PlayerState { seq: 1, pos: [10.0, 0.0, 0.0], ..Default::default() });
+        assert_eq!(wait_for(&b, |v| v.population_leader == Some(aid)).population_leader, Some(aid));
+        a.send_state(PlayerState { seq: 2, pos: [0.0, 0.0, 0.0], ..Default::default() });
+        b.send_state(PlayerState { seq: 2, pos: [10.0, 0.0, 0.0], ..Default::default() });
+        wait_for(&b, |v| v.states.get(&aid).is_some_and(|(s, _)| s.seq == 2));
+        wait_for(&a, |v| v.states.get(&bid).is_some_and(|(s, _)| s.seq == 2));
+        b.share(ObjectKind::Ped, 50, [10.0, 5.0, 0.0], 0.0, 1);
+        b.share(ObjectKind::Vehicle, 51, [10.0, 6.0, 0.0], 0.0, PARKED_TAG | 1);
+        b.share(ObjectKind::Ped, 52, [10.0, 5.0, 9.0], 0.0, 2);
+        b.share(ObjectKind::Vehicle, 53, [75.0, 0.0, 0.0], 0.0, PARKED_TAG | 2);
+        b.spawn_object(ObjectKind::Vehicle, 54, [10.0, 7.0, 0.0], 0.0);
+        a.share(ObjectKind::Ped, 55, [10.0, 8.0, 0.0], 0.0, 1);
+        let v = wait_for(&b, |v| v.objects.values().any(|o| o.model == 54) && v.objects.values().any(|o| o.model == 55));
+        let models: std::collections::BTreeSet<_> = v.objects.values().map(|o| o.model).collect();
+        assert_eq!(models, [52, 53, 54, 55].into_iter().collect());
+    }
+
+    #[test]
+    fn ambient_share_replay_cannot_duplicate_or_revive_vehicle() {
+        let (_rt, _server, addr)=serve();
+        let a=Client::connect(&addr,"owner",Identity::generate().unwrap()).unwrap();
+        let b=Client::connect(&addr,"observer",Identity::generate().unwrap()).unwrap();
+        let share=|tag| a.share(ObjectKind::Vehicle,99,[1.0,2.0,3.0],0.0,crate::proto::PARKED_TAG|tag);
+        share(1);
+        let first=wait_for(&b,|v|!v.objects.is_empty()).objects.into_values().next().unwrap();
+        share(1);
+        // The fresh command is the ordering barrier on the reliable stream.
+        share(2);
+        let v=wait_for(&b,|v|v.objects.values().any(|o|o.tag==crate::proto::PARKED_TAG|2));
+        assert_eq!(v.objects.len(),2);
+        a.remove_object(first.id);
+        wait_for(&b,|v|!v.objects.contains_key(&first.id));
+        share(1);
+        share(3);
+        let v=wait_for(&b,|v|v.objects.values().any(|o|o.tag==crate::proto::PARKED_TAG|3));
+        assert_eq!(v.objects.len(),2);
+        assert!(!v.objects.values().any(|o|o.tag==crate::proto::PARKED_TAG|1));
+    }
+
+    #[test]
+    fn inherited_parked_grant_never_redeems_the_new_owners_local_tag() {
+        for modern_origin in [true,false] {
+            let (_rt,_server,addr)=serve();
+            let a=Client::connect_caps(&addr,"source",Identity::generate().unwrap(),None,Some(true),modern_origin).unwrap();
+            let b=Client::connect(&addr,"successor",Identity::generate().unwrap()).unwrap();
+            let av=wait_for(&a,|v|v.players.len()==1);
+            let aid=av.id.unwrap(); let bid=wait_for(&b,|v|v.id.is_some()).id.unwrap();
+            a.share(ObjectKind::Vehicle,99,[1.,2.,3.],0.,crate::proto::PARKED_TAG|1);
+            let v=wait_for(&b,|v|!v.objects.is_empty());
+            let object=v.objects.values().next().unwrap();
+            let oid=object.id;
+            assert_eq!(object.parked_source,Some((aid,av.street_session.unwrap_or(0))));
+            assert!(object.claims_local_parked(aid,av.street_session));
+            a.close(); // successor game has not bound a single native handle
+            let v=wait_for(&b,|v|v.objects.get(&oid).is_some_and(|o|o.owner==bid));
+            let inherited=&v.objects[&oid];
+            assert_eq!(inherited.owner,bid); assert_eq!(v.objects.len(),1);
+            assert_eq!(inherited.parked_source,object.parked_source);
+            assert!(!inherited.claims_local_parked(bid,v.street_session));
+            // Same per-source serial is valid for another, distinct car.
+            b.share(ObjectKind::Vehicle,99,[12.,2.,3.],0.,crate::proto::PARKED_TAG|1);
+            let v=wait_for(&b,|v|v.objects.len()==2);
+            assert_eq!(v.objects.len(),2);
+            assert_eq!(v.objects.values().filter(|o|o.claims_local_parked(bid,v.street_session)).count(),1);
+        }
+    }
+    #[test]
+    fn reconnect_cannot_redeem_parked_tag_from_previous_connection() {
+        let (_rt,_server,addr)=serve();
+        let key=Identity::generate().unwrap();
+        let connect=||Client::connect(&addr,"owner",Identity::from_pkcs8(key.pkcs8()).unwrap()).unwrap();
+        let a=connect(); let av=wait_for(&a,|v|v.id.is_some());
+        a.share(ObjectKind::Vehicle,99,[1.,2.,3.],0.,crate::proto::PARKED_TAG|1);
+        let v=wait_for(&a,|v|!v.objects.is_empty()); let o=v.objects.values().next().unwrap();
+        assert!(o.claims_local_parked(av.id.unwrap(),av.street_session));
+        let b=connect(); let bv=wait_for(&b,|v|v.id.is_some());
+        assert_eq!(bv.id,av.id); assert_ne!(bv.street_session,av.street_session);
+        assert_eq!(bv.objects[&o.id].parked_source,o.parked_source);
+        assert!(!bv.objects[&o.id].claims_local_parked(bv.id.unwrap(),bv.street_session));
+    }
+
+    #[test]
+    fn occupied_parked_identity_survives_retirement_until_exit() {
+        let (_rt,_server,addr)=serve();
+        let a=Client::connect(&addr,"owner",Identity::generate().unwrap()).unwrap();
+        let b=Client::connect(&addr,"observer",Identity::generate().unwrap()).unwrap();
+        let aid=wait_for(&a,|v|v.players.len()==1).id.unwrap();
+        let share=|i|a.share(ObjectKind::Vehicle,99,[1.,2.,3.],0.,crate::proto::PARKED_TAG|i);
+        share(1);
+        let oid=wait_for(&b,|v|!v.objects.is_empty()).objects.into_values().next().unwrap().id;
+        let seat=PlayerState{seq:1,seat:-1,seat_parent:oid,vehicle:99,pos:[1.,2.,3.],
+            flags:flags::IN_VEHICLE|flags::DRIVER,..Default::default()};
+        a.send_state(seat);
+        assert_eq!(wait_for(&b,|v|v.states.get(&aid).is_some_and(|s|s.0.seat_parent==oid)).states[&aid].0.seat_parent,oid);
+        a.remove_object(oid); share(2);
+        let v=wait_for(&b,|v|v.objects.values().any(|o|o.tag==crate::proto::PARKED_TAG|2));
+        assert!(v.objects.contains_key(&oid));
+        a.send_state(PlayerState{seq:2,pos:seat.pos,..Default::default()});
+        assert_eq!(wait_for(&b,|v|v.states.get(&aid).is_some_and(|s|s.0.seq==2)).states[&aid].0.seat_parent,0);
+        // Production scans retry periodically; the client coalesces identical
+        // removals for five seconds, including ones declined while occupied.
+        let until=Instant::now()+Duration::from_secs(8);
+        while b.view().objects.contains_key(&oid) && Instant::now()<until {
+            a.remove_object(oid);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!wait_for(&b,|v|!v.objects.contains_key(&oid)).objects.contains_key(&oid));
     }
 
     #[test]
@@ -805,7 +1164,7 @@ mod tests {
         a.close();
         let Some(Event::Object(o)) = event(&c, |e| matches!(e, Event::Object(o) if o.owner != ia)) else { panic!("handed on") };
         assert_eq!(o.owner, ib, "the nearest player got it");
-        c.send_state(PlayerState { seq: 2, pos: [14.0, 0.0, 0.0], ..PlayerState::default() });
+        c.send_state(PlayerState { seq: 2, pos: [14.0, 0.0, 0.0], seat:-1,seat_parent:o.id,vehicle:o.model,flags:flags::DRIVER|flags::IN_VEHICLE, ..PlayerState::default() });
         std::thread::sleep(Duration::from_millis(200));
         c.take(o.id);
         let Some(Event::Object(o)) = event(&b, |e| matches!(e, Event::Object(o) if o.owner == ic)) else { panic!("c took it") };

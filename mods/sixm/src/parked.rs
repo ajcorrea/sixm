@@ -16,7 +16,8 @@ use crate::{objects, puppets, world};
 /// The most parked cars we share at once.
 const MOST: usize = 80;
 /// Shared within this (m) of our player.
-const SHARE: f32 = 180.0;
+const SHARE: f32 = larp_net::server::RELEVANT;
+const NEW_PER_SCAN: usize = 4;
 /// The most of our own cleared in one look.
 const CLEAR_MOST: usize = 10;
 const PENDING_WAIT: Duration = Duration::from_secs(5);
@@ -24,7 +25,7 @@ const PENDING_WAIT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct Parked {
     next_tag: u32,
-    pending: HashMap<u32, (Guid, Instant)>,
+    pending: HashMap<u32, (Guid, Instant, u64, [f32;3])>,
     /// Cars our player has sat in: never cleared.
     used: HashSet<String>,
 }
@@ -35,16 +36,32 @@ fn with<R>(f: impl FnOnce(&mut Parked) -> R) -> R {
     f(PARKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Parked::default))
 }
 
-/// The car we shared as `tag`, once the server has made it an object.
-pub fn claim(tag: u32) -> Option<Guid> {
-    with(|s| s.pending.remove(&tag)).map(|(g, _)| g)
+/// Drop connection-scoped handle claims. Preserve the tag counter across reconnects.
+pub fn clear() {
+    with(|s| { s.pending.clear(); s.used.clear(); });
 }
 
-/// Whether `tag` is a share of ours still to be claimed.
-pub fn awaits(tag: u32) -> bool {
-    with(|s| s.pending.contains_key(&tag))
+pub enum Claim { Bound(Guid), Defer, Reject }
+fn matches_request(model:u64, pos:[f32;3], grant_model:u64, grant_pos:[f32;3]) -> bool {
+    model != 0 && model == grant_model && pos == grant_pos
 }
-
+pub fn claim(m:&Mod, tag:u32, model:u64, pos:[f32;3]) -> Claim {
+    let Some((g,_,asked,at))=with(|s| s.pending.get(&tag).copied()) else {return Claim::Reject};
+    // Compare original request metadata, not the car's current position:
+    // a player may already have entered and driven it away.
+    if !matches_request(asked,at,model,pos) { return Claim::Reject }
+    match world::existence(m,g) {
+        Some(false)=>return Claim::Reject,
+        None=>return Claim::Defer,
+        Some(true)=>{}
+    }
+    match world::model_of(m,g) {
+        None|Some(0)=>Claim::Defer,
+        Some(actual) if actual==model=>{with(|s|s.pending.remove(&tag));Claim::Bound(g)}
+        _=>Claim::Reject,
+    }
+}
+pub fn pending_car(g:Guid)->bool { with(|s|s.pending.values().any(|(car,..)|*car==g)) }
 /// Every tick: remembers what our player sits in.
 pub fn note_used(m: &Mod, player: Guid) {
     if let Some(v) = world::vehicle_of(m, player) {
@@ -55,15 +72,23 @@ pub fn note_used(m: &Mod, player: Guid) {
 /// A stationary car of the game's own with every seat confirmed empty,
 /// that nothing of ours claims. An unreadable native is not proof.
 /// Cars a save put there count too: another player's save differs.
+pub(crate) fn protected_car(g: Guid) -> bool {
+    with(|s| s.used.contains(&g.to_string()) || s.pending.values().any(|(p, ..)| *p == g))
+}
+
 fn empty_car(m: &Mod, g: Guid) -> bool {
     !objects::is_object(g)
         && !puppets::is_puppet(g)
         && !crate::is_ours(g)
-        && !with(|s| s.used.contains(&g.to_string()) || s.pending.values().any(|(p, _)| *p == g))
+        && !protected_car(g)
         && world::exists(m, g)
         // A clone on its way or a mission vehicle is not ours to take.
         && m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(g)).is_some_and(|r| !r.bool())
-        && parked_and_empty(
+        && stationary_and_unoccupied(m, g)
+}
+
+fn stationary_and_unoccupied(m: &Mod, g: Guid) -> bool {
+    parked_and_empty(
             m.call(n::GET_ENTITY_SPEED, &Args::new().guid(g)).map(|r| r.float()),
             m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(g)).map(|r| r.int()),
             |seat| world::seat_occupant(m, g, seat),
@@ -84,8 +109,8 @@ fn parked_and_empty(
 /// From the population's tick. `together`: someone is near enough to share
 /// with; `ours_at`: whether a spot is in our charge; `seen`: whether another
 /// player is near enough to see it.
-pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, ours_at: &dyn Fn(Vector3) -> bool, seen: &dyn Fn(Vector3) -> bool, covered: &dyn Fn(u64, Vector3) -> bool) {
-    with(|s| s.pending.retain(|_, (_, at)| at.elapsed() < PENDING_WAIT));
+pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, ours_at: &dyn Fn(Vector3) -> bool, seen: &dyn Fn(Vector3) -> bool, covered: &dyn Fn(u64, Vector3) -> bool, shared_vehicle_spot: &dyn Fn(Vector3) -> bool) {
+    with(|s| s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT));
     let mine: Vec<(u32, [f32; 3])> = view
         .objects
         .values()
@@ -94,7 +119,12 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, ours_at: &dyn
         .collect();
     // Ours that no one needs: off the list, the car staying here.
     for (id, p) in &mine {
-        if !seen(Vector3::new(p[0], p[1], p[2])) {
+        // Scope loss alone is not retirement: the original owner can still be
+        // driving a car marked PARKED_TAG. Absence of a local handle is not
+        // evidence that the car is empty, either; objects::tick handles loss.
+        if !seen(Vector3::new(p[0], p[1], p[2]))
+            && objects::seat_vehicle(*id).is_some_and(|g| world::existence(m, g) == Some(true) && stationary_and_unoccupied(m, g))
+        {
             client.remove_object(*id);
         }
     }
@@ -102,38 +132,45 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, ours_at: &dyn
         return;
     }
     let mut have = mine.len() + with(|s| s.pending.len());
+    let mut added = 0;
     let mut cleared = 0;
     // Nearest first: what the cap leaves out is the farthest.
     let here = game::player_ped(m).and_then(|p| game::coords(m, p)).unwrap_or_default();
     let mut all: Vec<(f32, Guid, Vector3)> = crate::pool::vehicles().unwrap_or_default().into_iter().filter_map(|g| game::coords(m, g).map(|c| (c.distance(here), g, c))).collect();
     all.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (far, g, c) in all {
+        if far > SHARE { break; }
         if !empty_car(m, g) || world::model_of(m, g).is_some_and(|model| puppets::on_its_way(model, c)) {
             continue;
         }
         let Some(model) = world::model_of(m, g) else { continue };
         let duplicate = covered(model, c);
-        if !ours_at(c) || duplicate {
-            if duplicate && cleared < CLEAR_MOST && crate::npcs::clearing() {
+        let strict_follower = shared_vehicle_spot(c);
+        let ours = ours_at(c);
+        if strict_follower || !ours {
+            // No model substitution. This path handles only fully verified
+            // empty, non-mission cars with no local use or replication claim.
+            if crate::npcs::can_retire_duplicate(strict_follower, ours, duplicate) && cleared < CLEAR_MOST && crate::npcs::clearing() {
                 crate::npcs::delete_car(m, g);
                 cleared += 1;
             }
             continue;
         }
-        if far > SHARE || !seen(c) {
+        if !seen(c) {
             continue;
         }
-        if have >= MOST {
+        if have >= MOST || added >= NEW_PER_SCAN {
             continue;
         }
         let tag = with(|s| {
             s.next_tag = (s.next_tag + 1) & !PARKED_TAG;
             let tag = s.next_tag | PARKED_TAG;
-            s.pending.insert(tag, (g, Instant::now()));
+            s.pending.insert(tag, (g, Instant::now(),model,[c.x,c.y,c.z]));
             tag
         });
         client.share(ObjectKind::Vehicle, model, [c.x, c.y, c.z], world::heading(m, g).unwrap_or(0.0), tag);
         have += 1;
+        added += 1;
     }
 }
 
@@ -167,6 +204,14 @@ pub fn report(m: &Mod) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn same_tag_is_not_proof_of_the_same_vehicle() {
+        let a=[10.0,20.0,30.0];
+        assert!(matches_request(4,a,4,a));
+        assert!(!matches_request(4,a,5,a));
+        assert!(!matches_request(4,a,4,[11.0,20.0,30.0]));
+        assert!(!matches_request(0,a,0,a));
+    }
     #[test]
     fn moving_unknown_or_occupied_cars_are_not_parked_candidates() {
         assert!(parked_and_empty(Some(0.1), Some(6), |_| Some(None)));

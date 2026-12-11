@@ -229,7 +229,56 @@ pub struct NetObject {
     /// with this tag), so it makes none; the others make a clone.
     #[serde(default)]
     pub tag: u32,
+    /// Immutable source of a parked Share. A tag is local to the source
+    /// connection; inheriting simulation ownership never transfers that tag.
+    /// Zero session means an old source without session negotiation.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub parked_source: Option<(u32,u64)>,
+    /// Immutable (origin player, session, request) for enrolled street vehicles.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub street: Option<(u32,u64,u32)>,
+    /// Also advertises paint support. Advances on every ownership handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint: Option<VehiclePaint>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VehiclePaint {
+    pub kit: u32,
+    pub slots: [u32; 4],
+}
+
+impl NetObject {
+    /// Only the source connection can redeem its local parked-handle receipt.
+    /// With older servers (no receipt field), retain their original behavior.
+    pub fn claims_local_parked(&self, me:u32, session:Option<u64>) -> bool {
+        self.kind==ObjectKind::Vehicle && self.tag & PARKED_TAG!=0 && self.owner==me
+            && self.parked_source.is_none_or(|source|source==(me,session.unwrap_or(0)))
+    }
+
+    pub(crate) fn assign_owner(&mut self, next: u32) {
+        if self.owner != next {
+            self.owner = next;
+            self.paint_epoch = self.paint_epoch.map(|v| v.wrapping_add(1).max(1));
+        }
+    }
+
+    pub(crate) fn cache_paint(&mut self, owner: u32, epoch: u64, model: u64, paint: VehiclePaint) -> bool {
+        if self.kind != ObjectKind::Vehicle || self.tag != 0 || self.owner != owner
+            || self.paint_epoch != Some(epoch) || self.model != model
+            || paint.kit == 0 || paint.kit == u32::MAX
+            || paint.slots.iter().any(|v| *v == 0 || *v == u32::MAX)
+            || self.paint.is_some()
+        {
+            return false;
+        }
+        self.paint = Some(paint);
+        true
+    }
+}
+
 
 /// Optional appearance keys keyed to a full model ID; never an engine memory image.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +313,8 @@ pub enum ClientMsg {
         /// Older protocol-11 games omit this; the oldest cannot decode Look.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outfits: Option<bool>,
+        #[serde(default, skip_serializing_if="Option::is_none")]
+        street: Option<bool>,
     },
     /// The server's challenge signed with the key (hex).
     Proof { signature: String },
@@ -304,6 +355,8 @@ pub enum ClientMsg {
     Share { kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32 },
     /// Hand object `object` to us (we are at it, say in its driver's seat).
     Take { object: u32 },
+    EnrollStreet { session:u64, request:u32, model:u64, pos:[f32;3], heading:f32 },
+    VehiclePaint { object: u32, epoch: u64, model: u64, paint: VehiclePaint },
     /// Our object goes, for everyone.
     Remove { object: u32 },
     Bye,
@@ -326,7 +379,10 @@ pub enum ServerMsg {
         objects: Vec<NetObject>,
         #[serde(default)]
         resources: Vec<ResourceRef>,
+        #[serde(default, skip_serializing_if="Option::is_none")]
+        street_session:Option<u64>,
     },
+    StreetDenied { request:u32 },
     Refused { reason: String },
     Joined { player: PlayerInfo },
     Left { id: u32 },
@@ -391,6 +447,8 @@ pub struct PlayerState {
     pub weapon: u64,
     /// The vehicle's model if in one, else 0.
     pub vehicle: u64,
+    /// Exact registered vehicle carrying this player. Zero is legacy/no registered vehicle.
+    pub seat_parent: u32,
     /// The ped's own model (0: the receiver picks).
     pub model: u64,
     /// The vehicle's pitch and roll in degrees when in one (its heading is
@@ -408,6 +466,8 @@ pub struct PlayerState {
 
 /// [`PlayerState::seat`] on foot.
 pub const NO_SEAT: i8 = -128;
+/// Receiver must wait, not search by model. Never resolves to a local handle.
+pub const UNRESOLVED_SEAT_PARENT:u32 = u32::MAX;
 
 impl Default for PlayerState {
     fn default() -> Self {
@@ -422,6 +482,7 @@ impl Default for PlayerState {
             flags: 0,
             weapon: 0,
             vehicle: 0,
+            seat_parent: 0,
             model: 0,
             pitch: 0.0,
             roll: 0.0,
@@ -500,6 +561,17 @@ pub fn decode_pose(b: &[u8]) -> Option<(u32, u32, &[u8])> {
 /// (`mods/sixm/VOICE.md`). Peers that do not know the tag drop it.
 const VOICE: u8 = 5;
 pub const MAX_VOICE: usize = 400;
+pub const LEGACY_VOICE_LEN: usize = 161;
+pub const LEGACY_VOICE_MARKER: u8 = 0x61;
+pub const OPUS_VOICE_MARKER: u8 = 0x62;
+pub const MAX_OPUS_VOICE: usize = 180;
+
+pub fn voice_extension(frame: &[u8]) -> Option<(&[u8], &[u8])> {
+    if frame.first() != Some(&LEGACY_VOICE_MARKER)
+        || frame.get(LEGACY_VOICE_LEN) != Some(&OPUS_VOICE_MARKER) { return None; }
+    let opus = &frame[LEGACY_VOICE_LEN + 1..];
+    (1..=MAX_OPUS_VOICE).contains(&opus.len()).then_some((&frame[..LEGACY_VOICE_LEN], opus))
+}
 
 pub fn encode_voice(from: u32, seq: u32, frame: &[u8]) -> Vec<u8> {
     let mut b = vec![VOICE];
@@ -552,6 +624,12 @@ impl Datagram {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
                 b.push(s.doors);
+                // Old p11 readers consume the fixed prefix; an old relay drops the extension.
+                if matches!(self, Datagram::State { .. }) && s.seat_parent != 0
+                    && s.vehicle != 0 && s.flags & flags::IN_VEHICLE != 0 && s.seat >= -1 {
+                    b.extend_from_slice(b"SP01");
+                    b.extend_from_slice(&s.seat_parent.to_le_bytes());
+                }
             }
             Datagram::Echo { nonce, sent_micros } => {
                 b.push(ECHO);
@@ -587,6 +665,10 @@ impl Datagram {
                     seat: *b.get(81)? as i8,
                     aim: [f32_at(82)?, f32_at(86)?, f32_at(90)?],
                     doors: *b.get(94)?,
+                    seat_parent: if tag == STATE && b.get(STATE_LEN..STATE_LEN+4)==Some(b"SP01")
+                        && u64_at(57)? != 0 && u16_at(47)? & flags::IN_VEHICLE != 0 && (*b.get(81)? as i8) >= -1 {
+                        u32_at(STATE_LEN+4)?
+                    } else { 0 },
                 };
                 let who = u32_at(1)?;
                 Some(if tag == OBJECT { Datagram::Object { id: who, state } } else { Datagram::State { from: who, state } })
@@ -677,6 +759,7 @@ mod tests {
                 seat: 2,
                 aim: [4.0, 5.5, -6.0],
                 doors: 5,
+                seat_parent: 0,
             },
         };
         assert_eq!(Datagram::decode(&s.encode()), Some(s));
@@ -687,6 +770,19 @@ mod tests {
         let e = Datagram::Echo { nonce: 42, sent_micros: 1234 };
         assert_eq!(Datagram::decode(&e.encode()), Some(e));
         assert_eq!(Datagram::decode(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn seat_parent_survives_relay_but_legacy_prefix_remains_identical() {
+        let s = PlayerState { vehicle: 17, seat_parent: 84, seat: 0, flags: flags::IN_VEHICLE, ..Default::default() };
+        let msg=Datagram::State{from:1,state:s};
+        let bytes=msg.encode();
+        assert_eq!(bytes.len(),STATE_LEN+8);
+        assert_eq!(Datagram::decode(&bytes),Some(msg));
+        assert_eq!(Datagram::decode(&bytes[..STATE_LEN]),Some(Datagram::State{from:1,state:PlayerState{seat_parent:0,..s}}));
+        assert_eq!(Datagram::decode(&bytes[..STATE_LEN+5]),None);
+        let relay=Datagram::decode(&bytes).unwrap().from_player(10);
+        assert_eq!(Datagram::decode(&relay.encode()),Some(Datagram::State{from:10,state:s}));
     }
 
     #[test]
@@ -726,3 +822,58 @@ mod tests {
 /// In a shared vehicle's tag: a parked car of its owner's world. It goes as
 /// an NPC does (not kept far from everyone) until a driver takes it.
 pub const PARKED_TAG: u32 = 1 << 31;
+
+#[cfg(test)]
+mod vehicle_paint_tests {
+    use super::*;
+
+    #[test]
+    fn old_object_has_no_paint_capability_and_old_readers_can_ignore_paint() {
+        let old = r#"{"id":8,"owner":2,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#;
+        let mut object: NetObject = serde_json::from_str(old).unwrap();
+        assert_eq!(object.paint_epoch, None);
+        assert_eq!(object.paint, None);
+        let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
+        assert!(!object.cache_paint(2, 0, 77, paint));
+        object.paint_epoch = Some(1);
+        assert!(object.cache_paint(2, 1, 77, paint));
+        let data = serde_json::to_value(&object).unwrap();
+        #[derive(Deserialize)]
+        struct LegacyObject { id: u32, owner: u32 }
+        let legacy: LegacyObject = serde_json::from_value(data).unwrap();
+        assert_eq!((legacy.id, legacy.owner), (8, 2));
+    }
+
+    #[test]
+    fn parked_receipt_is_optional_on_the_wire() {
+        let old=serde_json::json!({"id":11,"owner":2,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0,"tag":PARKED_TAG|1});
+        let mut o:NetObject=serde_json::from_value(old).unwrap();
+        assert!(o.claims_local_parked(2,Some(421)));
+        assert!(!o.claims_local_parked(1,Some(421)));
+        o.parked_source=Some((2,421));
+        #[derive(Deserialize)]
+        struct LegacyParked {id:u32,owner:u32,tag:u32}
+        let legacy:LegacyParked=serde_json::from_value(serde_json::to_value(&o).unwrap()).unwrap();
+        assert_eq!((legacy.id,legacy.owner,legacy.tag),(11,2,PARKED_TAG|1));
+    }
+
+    #[test]
+    fn paint_is_intact_on_handoff_and_late_packets_cannot_overwrite_it() {
+        let mut o = NetObject { id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
+            pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None };
+        let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
+        assert!(!o.cache_paint(1, 1, 77, paint));
+        assert!(!o.cache_paint(2, 1, 78, paint));
+        assert!(!o.cache_paint(2, 1, 77, VehiclePaint { kit: 19, slots: [2, 3, 0, 5] }));
+        assert!(o.cache_paint(2, 1, 77, paint));
+        assert!(!o.cache_paint(2, 1, 77, paint));
+        o.assign_owner(3);
+        o.assign_owner(2);
+        assert_eq!(o.paint, Some(paint));
+        assert_eq!(o.paint_epoch, Some(3));
+        let updated = VehiclePaint { kit: 19, slots: [2, 3, 4, 8] };
+        assert!(!o.cache_paint(2, 1, 77, updated));
+        assert!(!o.cache_paint(2, 3, 77, updated));
+        assert_eq!(o.paint, Some(paint));
+    }
+}

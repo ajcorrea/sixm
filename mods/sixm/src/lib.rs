@@ -31,6 +31,8 @@ mod code_patch;
 mod native_guards;
 mod native_task_order;
 mod damage;
+mod paint_factory;
+mod vehicle_paint;
 mod directory;
 mod drive;
 mod console;
@@ -55,6 +57,19 @@ mod pose;
 mod puppets;
 mod keys;
 mod ride;
+#[cfg(windows)]
+mod voice;
+#[cfg(not(windows))]
+mod voice {
+    pub fn settings_model() -> serde_json::Value { serde_json::Value::Null }
+    pub fn save_settings(_: &larp_mod_api::Mod, _: &serde_json::Value) -> Result<(), String> { Err("Voice needs Windows.".into()) }
+    pub fn start(_: &larp_mod_api::Mod) {}
+    pub fn stop() {}
+    pub fn tick(_: &larp_mod_api::Mod, _: Option<&larp_net::Client>) {}
+    pub fn command(_: &larp_mod_api::Mod, _: Option<&str>, _: Option<&str>) -> Result<String, String> {
+        Err("SixM voice currently needs Windows.".into())
+    }
+}
 mod stats;
 mod scene;
 mod skin;
@@ -62,6 +77,7 @@ mod story;
 mod resources;
 mod tp;
 mod update;
+mod vehtrace;
 mod spawn_trace;
 mod world;
 mod nameplates;
@@ -134,7 +150,7 @@ pub(crate) fn is_ours(g: Guid) -> bool {
     state().spawned.iter().any(|s| s.guid == g)
 }
 
-const HELP: &str = "sixm: menu (the server browser, F7) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | disconnect | name [n] | rules | players | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | nui [status|release] | console [open|close] (F8 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
+const HELP: &str = "sixm: menu (the server browser, F7) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | disconnect | name [n] | rules | players | settings | voice [on|off|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | nui [status|release] | console [open|close] (F8 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
 walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | health <id> [hp] | del <id>|all | list | \
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
 update [now] (this build; load a newer one) | story [on|off] (keep your story going; from the next start) | share [model] [ahead m] (a shared car) | objects | npcs (the shared population) | drop <id> | fights | spawnpoint [clear]";
@@ -166,6 +182,8 @@ pub(crate) fn timed<R>(m: &Mod, what: &str, f: impl FnOnce() -> R) -> R {
 fn main(m: Mod) {
     pad_source::start();
     m.on_unload(pad_source::stop);
+    voice::start(&m);
+    m.on_unload(voice::stop);
     if native_task_order::active() { m.log("native task order: native lock -> task registry -> entity"); }
     crashfix::apply(&m);
     let ticker = m.clone();
@@ -186,6 +204,7 @@ fn main(m: Mod) {
         // tick queued, and the typed text), then the console (F8).
         timed(&ticker, "resources", || net::with_client_or_none(|c| resources::tick(&ticker, c, c.map(|c| c.view()))));
         timed(&ticker, "console", || console::tick(&ticker));
+        net::with_client_or_none(|c| voice::tick(&ticker, c));
     });
     update::start(&m);
     m.on_unload(update::stop);
@@ -284,7 +303,7 @@ fn ask(m: &Mod, p: Pending) -> Result<(), String> {
     };
     let asked = match p.kind {
         Kind::Ped => world::request_ped(m, p.model, at, heading),
-        Kind::Vehicle => world::request_vehicle(m, p.model, at, heading),
+        Kind::Vehicle => world::request_vehicle(m, p.model, at, heading, "manual_local", 0),
     };
     if !asked {
         return Err("the create native was not called".into());
@@ -390,6 +409,8 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "join" => browse::join(m, &w.collect::<Vec<_>>()),
         "disconnect" => Ok(if net::disconnect_and_clear(m) { "disconnected".into() } else { "was not connected".into() }),
         "players" => Ok(net::players()),
+        "voice" if resources::voice_running() => voice::command(m, w.next(), w.next()),
+        "voice" => Err("This server isn't running the voice resource.".into()),
         "tp" => tp::go(m, &w.collect::<Vec<_>>().join(" ")),
         "puppets" => match w.next() {
             Some("on") => {
@@ -411,7 +432,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "outfit" => Ok(outfit::report(m, w.next().map(|s| s.parse().map_err(|_| "outfit [player id]".to_owned())).transpose()?)),
         "story" => story::command(m, w.next()),
         "bind" => keys::command(m, w.next(), w.next()),
-        "rebinds" => {menu::open_rebinds(m);Ok("SixM controls editor opened.".into())},
+        "rebinds" | "settings" => {menu::open_rebinds(m,line.split_whitespace().next()==Some("rebinds"));Ok("SixM settings opened.".into())},
         "ride" => ride::get_in(m),
         "report" => net::report_now(m),
         "fakelook" => {
@@ -461,6 +482,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "npcbare" => Ok(puppets::set_npc_bare(w.next() != Some("off"))),
         "clearing" => Ok(npcs::set_clearing(w.next() != Some("off"))),
         "vehicles" => Ok(parked::report(m)),
+        "paint" => vehicle_paint::report(m, w.next()),
         "drop" => {
             let id: u32 = w.next().and_then(|v| v.parse().ok()).ok_or("drop <object id>")?;
             net::with_client(|c| c.remove_object(id)).ok_or("not connected")?;

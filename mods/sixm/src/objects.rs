@@ -22,6 +22,39 @@ use crate::world;
 const SEND_EVERY: Duration = Duration::from_millis(50);
 const TAKE_EVERY: Duration = Duration::from_secs(1);
 const SPAWN_NOTICE: Duration = Duration::from_secs(8);
+const PARKED_INNER: f32 = 160.0;
+const PARKED_OUTER_SLOTS: usize = 8;
+
+fn parked_spawn_near(distance: Option<f32>) -> bool {
+    distance.is_some_and(|d| (0.0..=larp_net::server::RELEVANT).contains(&d))
+}
+
+#[test]
+fn new_parked_replicas_require_a_known_near_position() {
+    assert!(parked_spawn_near(Some(160.0)));
+    assert!(parked_spawn_near(Some(400.0)));
+    assert!(!parked_spawn_near(Some(400.1)));
+    assert!(!parked_spawn_near(Some(f32::NAN)));
+    assert!(!parked_spawn_near(None));
+}
+
+// Slow polling is only for an actually settled copy, not a stopped owner
+// whose replica still needs to catch up. Failed reads keep normal playback.
+fn parked_copy_settled(speed: f32, local_gap: Option<f32>, local_speed: Option<f32>) -> bool {
+    (0.0..0.3).contains(&speed)
+        && local_gap.is_some_and(|d| (0.0..=0.35).contains(&d))
+        && local_speed.is_some_and(|v| (0.0..0.3).contains(&v))
+}
+
+#[test]
+fn parked_copy_only_slows_when_both_ends_are_stopped_at_the_same_place() {
+    assert!(parked_copy_settled(0.0, Some(0.15), Some(0.1)));
+    assert!(!parked_copy_settled(0.0, Some(160.0), Some(0.1)));
+    assert!(!parked_copy_settled(0.0, Some(0.15), Some(3.0)));
+    assert!(!parked_copy_settled(5.0, Some(0.15), Some(0.1)));
+    assert!(!parked_copy_settled(0.0, None, Some(0.1)));
+    assert!(!parked_copy_settled(0.0, Some(0.15), None));
+}
 
 // A tight center test avoids blocking normal adjacent parking spaces.
 fn spawn_overlap(a: Vector3, b: Vector3) -> bool {
@@ -56,6 +89,10 @@ struct Local {
     doing: &'static str,
     /// A parked car (`crate::parked`): ours stays when the object goes.
     parked: bool,
+    // True only when we bound our own source native (not an inherited clone).
+    parked_native: bool,
+    /// Exact street vehicle originally belonging to this game (not a disposable clone).
+    street_native:bool,
     steered: Option<Instant>,
     /// For steering another's (see [`puppets::steer_copy`]).
     copied: puppets::Copied,
@@ -65,6 +102,8 @@ struct Local {
     bound: bool,
     // A blocked spawn retries without scanning every frame.
     blocked_until: Option<Instant>,
+    next_paint_read: Instant,
+    paint_playback: crate::vehicle_paint::Playback,
 }
 
 struct Objects {
@@ -75,13 +114,96 @@ struct Objects {
 
 static OBJECTS: Mutex<Objects> = Mutex::new(Objects { by_id: BTreeMap::new(), seq: 0, start: None });
 
+#[derive(Default)]
+struct StreetBook {
+    session:Option<u64>,
+    serial:u32,
+    active:Option<(u32,Guid,u64)>,
+    abandoned:Option<(u32,Instant)>,
+}
+fn street_book()->impl std::ops::DerefMut<Target=StreetBook>{
+    // OnceLock avoids returning a reference into a temporary mutex guard.
+    static BOOK:std::sync::OnceLock<Mutex<StreetBook>>=std::sync::OnceLock::new();
+    BOOK.get_or_init(Default::default).lock().unwrap_or_else(|e|e.into_inner())
+}
+impl StreetBook {
+    fn request(&mut self,session:u64,car:Guid,model:u64)->Option<(u32,bool)>{
+        if self.session!=Some(session){*self=Self{session:Some(session),..Default::default()};}
+        if let Some((n,g,m))=self.active && (g,m)==(car,model){return Some((n,false));}
+        self.serial=self.serial.checked_add(1)?;
+        self.active=Some((self.serial,car,model));
+        Some((self.serial,true))
+    }
+    fn claim(&self,session:u64,n:u32,model:u64)->Option<Guid>{
+        self.active.filter(|(nr,_,m)|self.session==Some(session)&&*nr==n&&*m==model).map(|(_,g,_)|g)
+    }
+}
+
+pub fn left_street_driver(){street_book().active=None;}
+pub fn enroll_driver(m:&Mod,c:&Client,ped:Guid,car:Guid,s:&larp_net::PlayerState)->bool {
+    let Some(session)=c.enrollment_session() else {return false};
+    if s.seat!=-1 || s.vehicle==0 || world::seat_occupant(m,car,-1)!=Some(Some(ped)) {return false}
+    // No claim against mission/script cars, existing parking grants, or locally generated replicas.
+    if crate::parked::pending_car(car) {return true}
+    if crate::is_ours(car)||crate::puppets::is_puppet(car)||crate::npcs::is_shared(car) {return false}
+    match m.call(larp_mod_api::natives::IS_ENTITY_A_MISSION_ENTITY,&larp_mod_api::Args::new().guid(car)).map(|r|r.bool()) {Some(true)=>return false,None=>return true,_=>{}}
+    let Some((request,new))=street_book().request(session,car,s.vehicle) else{return true};
+    if c.street_denied(request){return false}
+    if new {
+        c.enroll_street(session,request,s.vehicle,s.pos,s.heading);
+        crate::stats::event(format!("ev=street_request ticket={request}"));
+    }
+    true
+}
+
 fn objects() -> std::sync::MutexGuard<'static, Objects> {
     OBJECTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Registry audit (vehicle design step 2): game cars bound to two shared
+/// objects here, and shared cars that are also a player's puppet car (two
+/// identities, one body). Both should stay 0.
+pub(crate) fn binding_audit() -> (usize, usize) {
+    let bound: Vec<Guid> = objects().by_id.values().filter_map(|l| l.slot.guid()).collect();
+    let twice = bound.iter().enumerate().filter(|(i, g)| bound[..*i].contains(g)).count();
+    let players = crate::puppets::player_cars();
+    (twice, bound.iter().filter(|g| players.contains(g)).count())
 }
 
 /// Whether `g` is a shared object's vehicle here.
 pub fn is_object(g: Guid) -> bool {
     objects().by_id.values().any(|l| l.slot.guid() == Some(g))
+}
+
+/// Never bind a relay-rejected seat claim even if a lookup key could collide.
+pub(crate) fn cabin_track(id: u32, veh: Guid) -> Option<(f32, bool)> {
+    let state = objects();
+    let local = state.by_id.get(&id)?;
+    (local.slot.guid() == Some(veh)).then_some(())?;
+    local.copied.cabin_track(veh, Instant::now())
+}
+
+pub fn seat_vehicle(id:u32)->Option<Guid>{
+    if id == u32::MAX { return None; }
+    objects().by_id.get(&id)?.slot.guid()
+}
+
+/// Resolve only a locally bound handle, never a nearby same-model car.
+pub fn object_id_for_vehicle(g: Guid) -> Option<u32> {
+    let o=objects();
+    let mut ids=o.by_id.iter().filter(|(_, l)| l.slot.guid()==Some(g)).map(|(id,_)| *id);
+    let id=ids.next()?;
+    ids.next().is_none().then_some(id)
+}
+
+/// A bound shared car by exact server object ID, never by proximity or model alone.
+pub fn paint_vehicle(view: &View, id: u32) -> Option<(Guid, u64)> {
+    let n = view.objects.get(&id)?;
+    if n.kind != larp_net::ObjectKind::Vehicle { return None; }
+    let local = objects();
+    let l = local.by_id.get(&id)?;
+    if !l.bound { return None; }
+    Some((l.slot.guid()?, n.model))
 }
 
 /// Shared objects' vehicles here with their owners and models, for puppets
@@ -107,11 +229,12 @@ pub fn unbound_cars(view: &View) -> BTreeMap<u32, Vec<(u64, Vector3)>> {
 
 /// Deletes every object's vehicle here (disconnected, or the mod going).
 pub fn clear(m: &Mod) {
+    *street_book()=StreetBook::default(); crate::parked::clear();
     let all: Vec<Local> = std::mem::take(&mut objects().by_id).into_values().collect();
     for l in all {
         // A parked car we run is the game's own: it stays.
         if let Some(g) = l.slot.guid()
-            && !(l.parked && l.doing == "ours")
+            && !l.street_native && !(l.parked_native && l.parked && l.doing == "ours")
         {
             crate::puppets::retire_car(m, g);
         }
@@ -143,28 +266,87 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     };
     for l in gone {
         if let Some(g) = l.slot.guid()
-            && !(l.parked && l.owner == me)
+            && !l.street_native && !(l.parked_native && l.parked && l.owner == me)
         {
             crate::puppets::retire_car(m, g);
         }
     }
     let player = game::player_ped(m);
+    let here = player.and_then(|p| game::coords(m, p));
     let start = *objects().start.get_or_insert_with(Instant::now);
-    for (id, net) in ordered_vehicles(&view.objects) {
+    let mut queue = Vec::new();
+    let mut outer_parked = 0;
+    {
+        let locals = objects();
+        for (id, net) in ordered_vehicles(&view.objects) {
+            let parked = net.tag & larp_net::PARKED_TAG != 0 && net.street.is_none();
+            let priority = if manual(net) { 0 } else if !parked { 1 } else { 2 };
+            let distance = here.map(|at| {
+                let [x, y, z] = view.object_states.get(id).map_or(net.pos, |(s, _)| s.pos);
+                at.distance(Vector3::new(x, y, z))
+            });
+            let continuing = locals.by_id.get(id).is_some_and(|l| !matches!(l.slot, Slot::None));
+            // Honor existing handle proofs and ownership first. A distant new
+            // parked replica must not compete with requested and occupied cars.
+            if parked && net.owner != me && !continuing && !parked_spawn_near(distance) { continue; }
+            let outer = parked && net.owner != me && distance.is_some_and(|d| d > PARKED_INNER);
+            if outer && continuing { outer_parked += 1; }
+            queue.push((priority, distance.unwrap_or(f32::INFINITY), id, net, outer && !continuing));
+        }
+    }
+    queue.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then(a.2.cmp(b.2)));
+    for (_, _, id, net, outer_new) in queue {
+        if outer_new {
+            if outer_parked >= PARKED_OUTER_SLOTS { continue; }
+            outer_parked += 1;
+        }
         let kept = objects().by_id.remove(id);
         // An empty car we shared and no longer know (answered too late): taken
         // off the list. Making it would put a second one on top of the first.
-        if kept.is_none() && net.owner == me && net.tag & larp_net::PARKED_TAG != 0 && !crate::parked::awaits(net.tag) {
-            client.remove_object(*id);
-            continue;
+        let mut original=None;
+        let mut parked_original=None;
+        if kept.is_none() && net.claims_local_parked(me,view.street_session) {
+            match crate::parked::claim(m,net.tag,net.model,net.pos) {
+                crate::parked::Claim::Bound(g)=>parked_original=Some(g),
+                crate::parked::Claim::Defer=>continue,
+                crate::parked::Claim::Reject=>{client.remove_object(*id);continue;}
+            }
+        }
+        let mut promoted=None;
+        if let Some((origin,session,ticket))=net.street && kept.is_none() {
+            if net.owner==me && origin==me {
+                if view.street_session==Some(session) {
+                    original=street_book().claim(session,ticket,net.model).filter(|g|
+                        world::model_of(m,*g)==Some(net.model) && player.is_some_and(|p|
+                            world::vehicle_of(m,p)==Some(*g) && world::seat_occupant(m,*g,-1)==Some(Some(p))));
+                }
+                if original.is_none(){
+                    // A late grant, reconnect or reused same-model handle must never create a copy.
+                    let mut b=street_book();
+                    if b.abandoned.is_none_or(|(n,t)|n!=*id || t.elapsed()>Duration::from_secs(2)){
+                        b.abandoned=Some((*id,Instant::now())); client.remove_object(*id);
+                    }
+                    continue;
+                }
+            } else {
+                if !view.object_states.contains_key(id){continue}
+                let declared=view.states.get(&origin).is_some_and(|(s,t)|t.elapsed()<Duration::from_secs(2)
+                    && s.seat_parent==*id && s.vehicle==net.model && s.seat==-1
+                    && s.flags & (larp_net::flags::IN_VEHICLE|larp_net::flags::DRIVER)==(larp_net::flags::IN_VEHICLE|larp_net::flags::DRIVER));
+                // Transfer the explicit driver's confirmed occupied private handle, or its one
+                // outstanding creation ticket. Never issue a parallel create or eject a local rider.
+                match puppets::promote_driver_car(m,origin,*id,net.model,declared) {
+                    Ok(slot)=>promoted=slot,Err(())=>continue
+                }
+            }
         }
         let mut l = kept.unwrap_or_else(|| {
             // One we shared ourselves is already here.
-            let own = (net.owner == me).then(|| crate::parked::claim(net.tag)).flatten();
-            let slot = own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model });
+            let own = original.or(parked_original);
+            let slot = promoted.unwrap_or_else(||own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model }));
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
-            Local { slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, steered: None, copied: Default::default(),
-                received: Instant::now(), waited: false, unconfirmed: false, bound: false, blocked_until: None }
+            Local { slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), steered: None, copied: Default::default(),
+                received: Instant::now(), waited: false, unconfirmed: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default() }
         });
         // Taken by a driver, it is parked no more.
         l.parked = net.tag & larp_net::PARKED_TAG != 0;
@@ -178,7 +360,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         let (pos, heading) = state.map_or((net.pos, net.heading), |s| (s.pos, s.heading));
         let at = Vector3::new(pos[0], pos[1], pos[2]);
         // Ours that the game itself took away is gone, not to be made again.
-        if net.owner == me && net.tag & larp_net::PARKED_TAG != 0 && l.slot.guid().is_some_and(|g| world::existence(m, g)==Some(false)) {
+        if net.owner == me && (net.street.is_some() || (l.parked && l.parked_native)) && l.slot.guid().is_some_and(|g| world::existence(m, g)==Some(false)) {
             client.remove_object(*id);
             continue;
         }
@@ -204,7 +386,12 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             l.blocked_until = None;
         }
         let key = if manual(net) { puppets::VehicleKey::Manual(*id) } else { puppets::VehicleKey::Shared(*id) };
-        puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None);
+        let owner_driving = view.states.get(&net.owner).is_some_and(|(s, seen)| {
+            seen.elapsed() <= Duration::from_secs(2) && s.seat_parent == *id
+                && s.seat == -1 && s.flags & larp_net::flags::DRIVER != 0
+        });
+        let background = !manual(net) && net.street.is_none() && !owner_driving;
+        puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None, background);
         let Some(veh) = l.slot.guid() else {
             let held = matches!(l.slot, Slot::HeldVehicle { .. });
             l.doing = if held { "creation could not be confirmed" } else { "waiting for local creation" };
@@ -226,7 +413,19 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             l.bound = true;
         }
         if net.owner == me {
+            crate::drive::forget_brake(veh);
             l.doing = "ours";
+            // Capture on initial ownership only for now. Do not overwrite the
+            // retained owner appearance with a newly generated local copy.
+            let now = Instant::now();
+            if let Some(epoch) = net.paint_epoch
+                && net.paint.is_none() && l.bound && now >= l.next_paint_read
+            {
+                l.next_paint_read = now + Duration::from_secs(3);
+                if let Some(paint) = crate::vehicle_paint::capture(m, veh, net.model) {
+                    client.vehicle_paint(*id, epoch, net.model, paint);
+                }
+            }
             // A parked car standing still says so once a second.
             let every = if l.parked && world::speed(m, veh) < 0.3 { Duration::from_secs(1) } else { SEND_EVERY };
             if l.last_sent.is_none_or(|t| t.elapsed() >= every)
@@ -257,6 +456,9 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 l.last_sent = Some(Instant::now());
             }
         } else {
+            if manual(net) && let Some(paint) = net.paint {
+                l.paint_playback.apply(m, veh, net.model, paint);
+            }
             if let Some(s) = &state {
                 // What we did to it goes to its owner; then it is as theirs.
                 if let Some(damage) = crate::damage::taken(m, veh) {
@@ -270,15 +472,20 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             // its owner's states.
             let driving = player.is_some_and(|p| world::vehicle_of(m, p) == Some(veh) && world::seat_of(m, p, veh) == Some(-1));
             if driving {
+                crate::drive::forget_brake(veh);
                 l.doing = "asked for (we drive it)";
                 if l.asked_take.is_none_or(|t| t.elapsed() >= TAKE_EVERY) {
                     client.take(*id);
                     l.asked_take = Some(Instant::now());
                 }
             } else if let Some(s) = state {
-                if !l.parked || s.speed >= 0.3 || l.steered.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+                let slow_window = l.parked && l.steered.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+                let settled = slow_window && s.speed < 0.3 && parked_copy_settled(
+                    s.speed, game::coords(m, veh).map(|c| c.distance(at)),
+                    world::velocity_read(m, veh).map(|v| v.x.hypot(v.y).hypot(v.z)));
+                if !settled {
                     let rtt = view.player_rtt.get(&net.owner).copied();
-                    if let Some(doing) = view.object_history.get(id).and_then(|h| puppets::steer_copy(m, veh, h, rtt, &mut l.copied)) {
+                    if let Some(doing) = view.object_history.get(id).and_then(|h| puppets::steer_copy(m, veh, *id, h, rtt, l.parked, &mut l.copied)) {
                         l.doing = doing;
                         l.steered = Some(Instant::now());
                     }
@@ -332,9 +539,19 @@ mod spawn_tests {
     }
 
     #[test]
+    fn street_receipts_never_rebind_same_model_after_vehicle_exit_or_reconnect() {
+        let mut b=super::StreetBook::default(); let car=larp_mod_api::Guid{high:1,low:8}; let next=larp_mod_api::Guid{high:2,low:8};
+        assert_eq!(b.request(5,car,17),Some((1,true)));
+        assert_eq!(b.request(5,car,17),Some((1,false)));
+        assert_eq!(b.claim(5,1,17),Some(car)); assert_eq!(b.claim(5,1,18),None);
+        assert_eq!(b.request(5,next,17),Some((2,true)));assert_eq!(b.claim(5,1,17),None);
+        b.active=None; assert_eq!(b.claim(5,2,17),None);
+        assert_eq!(b.request(6,car,17),Some((1,true)));assert_eq!(b.claim(5,1,17),None);
+    }
+    #[test]
     fn manual_vehicles_run_before_parked_traffic() {
         let entry = |id, kind, tag| NetObject { id, kind, tag, owner: 1, model: 123,
-            pos: [0.0; 3], heading: 0.0 };
+            pos: [0.0; 3], heading: 0.0, parked_source:None,street:None, paint_epoch: None, paint: None };
         let objects = BTreeMap::from([
             (1, entry(1, ObjectKind::Vehicle, PARKED_TAG | 1)),
             (2, entry(2, ObjectKind::Ped, 0)),

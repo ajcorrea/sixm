@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use ureq::ResponseExt;
 
 use crate::identity::verify;
 
@@ -89,6 +90,28 @@ fn http_error(name: &str, response: &ureq::http::Response<ureq::Body>) -> Failur
         retry: Duration::from_secs(wait.max(reset).max(if rate { 900 } else { 0 })),
     }
 }
+/// Only the fixed canonical alias may pin to a tagged release. The signature
+/// and DLL hash are still verified even when a tag was found in redirects.
+fn tagged_release(uri: &ureq::http::Uri) -> Option<String> {
+    if uri.scheme_str() != Some("https") || uri.authority()?.as_str() != "github.com" || uri.query().is_some() {
+        return None;
+    }
+    let root = "/ajcorrea/sixm/releases/download/";
+    let tag = uri.path().strip_prefix(root)?.strip_suffix("/update.json")?;
+    if tag.is_empty() || tag.len() > 80 || matches!(tag, "." | "..")
+        || !tag.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
+        return None;
+    }
+    Some(format!("https://github.com{root}{tag}"))
+}
+/// Limit how long a normal request can reuse an old latest-release redirect.
+/// Use a shared time bucket, not a unique URL per player, and keep conditional
+/// requests and explicit rate limits. Custom sources are left untouched.
+fn manifest_url(from: &str, epoch: u64) -> String {
+    if from == FROM { format!("{from}/update.json?release_check={}", epoch / 20) }
+    else { format!("{from}/update.json") }
+}
+
 pub fn check(
     from: &str,
     key: &str,
@@ -98,11 +121,13 @@ pub fn check(
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
+        .save_redirect_history(from == FROM)
         .build()
         .into();
     let prior = prior.filter(|v| v.from == from && v.build <= have);
+    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let mut req = agent
-        .get(format!("{from}/update.json"))
+        .get(manifest_url(from, epoch))
         .header("Cache-Control", "no-cache");
     if let Some(v) = prior {
         req = req.header("If-None-Match", v.tag.as_str());
@@ -117,6 +142,12 @@ pub fn check(
     if res.status().as_u16() != 200 {
         return Err(http_error("update.json", &res));
     }
+    let tagged = if from == FROM {
+        res.get_redirect_history().and_then(|history| history.iter().find_map(tagged_release))
+    } else { None };
+    // Use the manifest's tagged release for the payload. A publication
+    // between lookups must not make signature and binary come from another build.
+    let asset_from = tagged.as_deref().unwrap_or(from);
     let tag = res
         .headers()
         .get("etag")
@@ -145,7 +176,7 @@ pub fn check(
     }
     let get = |name: &str, most: u64| -> Result<Vec<u8>, Failure> {
         let mut res = agent
-            .get(format!("{from}/{name}"))
+            .get(format!("{asset_from}/{name}"))
             .call()
             .map_err(|e| error(format!("{name}: {e}")))?;
         if res.status().as_u16() != 200 {
@@ -227,6 +258,29 @@ mod tests {
             ("update.sig", signature),
             ("sixm.dll", served_dll.to_vec()),
         ])
+    }
+
+    #[test]
+    fn only_the_canonical_alias_rotates_cache_keys() {
+        assert_eq!(manifest_url(FROM,100),manifest_url(FROM,119));
+        assert_ne!(manifest_url(FROM,119),manifest_url(FROM,120));
+        assert_eq!(manifest_url("http://127.0.0.1:54321",120),"http://127.0.0.1:54321/update.json");
+    }
+
+    #[test]
+    fn canonical_redirect_can_pin_a_release_but_not_another_origin() {
+        let good="https://github.com/ajcorrea/sixm/releases/download/p11.109/update.json".parse().unwrap();
+        assert_eq!(tagged_release(&good).as_deref(),Some("https://github.com/ajcorrea/sixm/releases/download/p11.109"));
+        for invalid in [
+            "http://github.com/ajcorrea/sixm/releases/download/v5/update.json",
+            "https://github.com.example/ajcorrea/sixm/releases/download/v5/update.json",
+            "https://github.com/other/sixm/releases/download/v5/update.json",
+            "https://github.com/ajcorrea/sixm/releases/download/../update.json",
+            "https://github.com/ajcorrea/sixm/releases/download/v5/sub/update.json",
+            "https://github.com/ajcorrea/sixm/releases/download/v5/update.json?q=1"
+        ] {
+            assert_eq!(tagged_release(&invalid.parse().unwrap()),None);
+        }
     }
 
     #[test]

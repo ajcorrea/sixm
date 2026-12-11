@@ -216,7 +216,7 @@ pub fn heading(m: &Mod, entity: Guid) -> Option<f32> {
 /// `CREATE_VEHICLE(struct)`: a 60h-byte creation struct (+0 model, +20h
 /// position, +30h heading in radians, +3Ah a flag the story sets), then a
 /// u64 and a u32 (zero).
-pub fn request_vehicle(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -> bool {
+pub fn request_vehicle(m: &Mod, model: u64, at: Vector3, heading_degrees: f32, origin: &'static str, pending: usize) -> bool {
     let mut s = Packed::new(14);
     s.u64(0, model)
         .u64(0x18, 0xffff_ffff_0000_0000)
@@ -225,7 +225,7 @@ pub fn request_vehicle(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -
         .u64(0x38, 0xffff_ffff_0001_0000);
     s.u64(0x68, ID_BOX);
     let args = s.onto(Args::new());
-    crate::spawn_trace::trace(m, crate::spawn_trace::Operation::Vehicle, || m.call(n::CREATE_VEHICLE, &args).is_some())
+    crate::spawn_trace::trace(m, crate::spawn_trace::Operation::Vehicle { origin, model, pending }, || m.call(n::CREATE_VEHICLE, &args).is_some())
 }
 
 /// `SET_VEHICLE_ON_GROUND_PROPERLY(vehicle, false, 0, false)` (this build's
@@ -449,11 +449,16 @@ pub fn speed(m: &Mod, entity: Guid) -> f32 {
 
 /// `GET_ENTITY_VELOCITY(entity, 0)`.
 pub fn velocity(m: &Mod, entity: Guid) -> Vector3 {
-    m.call(n::GET_ENTITY_VELOCITY, &Args::new().guid(entity).int(0)).map_or(Vector3::new(0.0, 0.0, 0.0), |r| r.vector())
+    velocity_read(m, entity).unwrap_or(Vector3::new(0.0, 0.0, 0.0))
 }
 
-pub fn set_velocity(m: &Mod, entity: Guid, v: Vector3) {
-    m.call(n::SET_ENTITY_VELOCITY, &Args::new().guid(entity).vector(v));
+pub fn velocity_read(m: &Mod, entity: Guid) -> Option<Vector3> {
+    m.call(n::GET_ENTITY_VELOCITY, &Args::new().guid(entity).int(0)).map(|r| r.vector()).filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+}
+
+/// True means the native dispatch ran, not that the physics body moved.
+pub fn set_velocity(m: &Mod, entity: Guid, v: Vector3) -> bool {
+    m.call(n::SET_ENTITY_VELOCITY, &Args::new().guid(entity).vector(v)).is_some()
 }
 
 /// The vehicle `ped` is in or getting into (`GET_VEHICLE_PED_IS_USING(ped, 0)`).
@@ -788,11 +793,19 @@ pub(crate) fn ambient_ped_density(m: &Mod, value: f32) {
     m.call(n::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, &args);
 }
 
-pub(crate) fn ambient_traffic_density(m: &Mod, value: f32) {
+fn ambient_traffic_density(m: &Mod, value: f32) {
+    ambient_moving_density(m, value);
+    ambient_parked_density(m, value);
+}
+
+pub(crate) fn ambient_moving_density(m: &Mod, value: f32) {
     let args = Args::new().float(value);
     m.call(n::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &args);
     m.call(n::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &args);
-    m.call(n::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &args);
+}
+
+pub(crate) fn ambient_parked_density(m: &Mod, value: f32) {
+    m.call(n::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &Args::new().float(value));
 }
 
 #[path = "ped_task_gate.rs"]
