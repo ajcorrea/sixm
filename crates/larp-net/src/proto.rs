@@ -18,7 +18,12 @@ pub const DEFAULT_PORT: u16 = 30_120;
 /// biggest).
 pub const MAX_MESSAGE: usize = 1024 * 1024;
 /// The most a resource's client files may come to.
-pub const MAX_BUNDLE: usize = 768 * 1024;
+pub const MAX_BUNDLE: usize = 6 * 1024 * 1024;
+/// The most that goes among the other messages. A bigger bundle has a stream
+/// of its own, so chat and the rest don't wait for it.
+pub const MAX_INLINE_BUNDLE: usize = 768 * 1024;
+/// The longest bundle message: its files' text grows as JSON.
+pub const MAX_BUNDLE_MESSAGE: usize = 2 * MAX_BUNDLE;
 
 /// A resource the server has for its players: its name and its client
 /// files' hash ([`Bundle::hash_of`]). A game that has that hash cached
@@ -97,6 +102,23 @@ impl PlayerInfo {
     }
 }
 
+/// A segment anchored in monotonic server milliseconds. Selectors, not engine indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeatherSegment {
+    pub epoch: u64, pub revision: u64,
+    pub from: u32, pub to: u32,
+    pub start_ms: u64, pub duration_ms: u32, pub sample_ms: u64,
+}
+
+impl WeatherSegment {
+    pub fn fraction(self) -> f32 {
+        if self.duration_ms == 0 { return 1.0; }
+        (self.sample_ms.saturating_sub(self.start_ms) as f64 / f64::from(self.duration_ms)).min(1.0) as f32
+    }
+
+    pub fn dominant(self) -> u32 { if self.fraction() < 0.5 { self.from } else { self.to } }
+}
+
 /// The world every player shares, set by the server: the time of day (its
 /// clock runs on, `ms_per_minute` real milliseconds a game minute), the
 /// weather and whether the game's own people and traffic are about.
@@ -110,11 +132,13 @@ pub struct World {
     pub weather: u32,
     /// The game's ambient peds and traffic: off, every client clears them.
     pub ambient: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_segment: Option<WeatherSegment>,
 }
 
 impl Default for World {
     fn default() -> Self {
-        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true }
+        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, weather_segment: None }
     }
 }
 
@@ -126,6 +150,9 @@ impl World {
 
     /// This world `by` later: its clock moved on.
     pub fn advanced(mut self, by: std::time::Duration) -> World {
+        if let Some(t) = &mut self.weather_segment {
+            t.sample_ms = t.sample_ms.saturating_add(u64::try_from(by.as_millis()).unwrap_or(u64::MAX));
+        }
         let game_secs = if self.ms_per_minute == 0 { 0 } else { (by.as_millis() as u64 * 60 / u64::from(self.ms_per_minute)) as u32 };
         let t = (self.day_seconds() + game_secs) % 86_400;
         (self.hour, self.minute, self.second) = ((t / 3600) as u8, ((t / 60) % 60) as u8, (t % 60) as u8);
@@ -359,7 +386,13 @@ pub enum ClientMsg {
     VehiclePaint { object: u32, epoch: u64, model: u64, paint: VehiclePaint },
     /// Our object goes, for everyone.
     Remove { object: u32 },
-    Bye,
+    /// Leaving: `code` is the game's exit code when the game itself is ending
+    /// (0: closed), none when only leaving the server. Older clients send no
+    /// code and older servers ignore it.
+    Bye {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<u32>,
+    },
     /// Leaving, back in a moment as the same key (sixm reloading): the
     /// server holds the id for [`crate::server::AWAY_HOLD`] before telling
     /// anyone this player left.
@@ -556,6 +589,28 @@ pub fn decode_pose(b: &[u8]) -> Option<(u32, u32, &[u8])> {
     Some((u32_at(1)?, u32_at(5)?, &b[9..]))
 }
 
+/// A shared ped's pose, keyed by object id instead of player id.
+pub const OBJECT_POSE: u8 = 6;
+
+pub fn encode_object_pose(id: u32, seq: u32, pose: &[u8]) -> Vec<u8> {
+    assert!(pose.len() <= MAX_POSE);
+    let mut b = Vec::with_capacity(9 + pose.len());
+    b.push(OBJECT_POSE);
+    b.extend_from_slice(&id.to_le_bytes());
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.extend_from_slice(pose);
+    b
+}
+
+/// `(id, seq, pose)` of a shared ped's pose datagram.
+pub fn decode_object_pose(b: &[u8]) -> Option<(u32, u32, &[u8])> {
+    if *b.first()? != OBJECT_POSE || b.len() > 9 + MAX_POSE {
+        return None;
+    }
+    let u32_at = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    Some((u32_at(1)?, u32_at(5)?, &b[9..]))
+}
+
 /// A 20 ms frame of a player's voice, as a datagram of its own, laid out as a
 /// pose is: tag, who (0 from a client), a count, then the codec's bytes
 /// (`mods/sixm/VOICE.md`). Peers that do not know the tag drop it.
@@ -719,6 +774,11 @@ pub fn reader<T: for<'de> Deserialize<'de> + Send + 'static>(
 
 /// Reads one reliable message; `None` at the stream's end.
 pub async fn read_msg<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream) -> Result<Option<T>, crate::Error> {
+    read_msg_within(recv, MAX_MESSAGE).await
+}
+
+/// [`read_msg`], of at most `most` bytes.
+pub async fn read_msg_within<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream, most: usize) -> Result<Option<T>, crate::Error> {
     let mut len = [0u8; 4];
     match recv.read_exact(&mut len).await {
         Ok(()) => {}
@@ -726,7 +786,7 @@ pub async fn read_msg<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream
         Err(e) => return Err(crate::Error::Io(e.to_string())),
     }
     let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_MESSAGE {
+    if len > most {
         return Err(crate::Error::Protocol(format!("a message of {len} bytes")));
     }
     let mut body = vec![0u8; len];
@@ -737,6 +797,27 @@ pub async fn read_msg<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_pose_round_trips_at_the_limit() {
+        let pose = vec![0x5a; MAX_POSE];
+        let mut b = encode_object_pose(0x1234_5678, 0x90ab_cdef, &pose);
+        assert_eq!(&b[..9], &[6, 0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x90]);
+        assert_eq!(decode_object_pose(&b), Some((0x1234_5678, 0x90ab_cdef, pose.as_slice())));
+        assert!(decode_object_pose(&b[..8]).is_none());
+        b.push(0);
+        assert!(decode_object_pose(&b).is_none());
+    }
+
+    #[test]
+    fn object_pose_is_not_a_player_pose_or_state() {
+        let b = encode_object_pose(7, 9, b"pose");
+        assert!(decode_pose(&b).is_none());
+        assert!(Datagram::decode(&b).is_none());
+        assert!(decode_object_pose(&encode_pose(7, 9, b"pose")).is_none());
+        let state = Datagram::Object { id: 7, state: PlayerState::default() };
+        assert!(decode_object_pose(&state.encode()).is_none());
+    }
 
     #[test]
     fn datagrams_round_trip() {
@@ -875,5 +956,28 @@ mod vehicle_paint_tests {
         assert!(!o.cache_paint(2, 1, 77, updated));
         assert!(!o.cache_paint(2, 3, 77, updated));
         assert_eq!(o.paint, Some(paint));
+    }
+}
+#[cfg(test)]
+mod weather_compat {
+    use super::*;
+    #[test]
+    fn old_world_and_new_world_read_in_both_directions() {
+        #[derive(Deserialize)]
+        struct Legacy { weather: u32, hour: u8, minute: u8, second: u8, ms_per_minute: u32, ambient: bool }
+        let old = r#"{"hour":9,"minute":1,"second":2,"ms_per_minute":0,"weather":2,"ambient":false}"#;
+        let mut w: World = serde_json::from_str(old).unwrap();
+        assert!(w.weather_segment.is_none());
+        w.weather_segment = Some(WeatherSegment { epoch:3, revision:1, from:1, to:2,
+            start_ms:500, duration_ms:1000, sample_ms:250 });
+        let v = serde_json::to_value(w).unwrap();
+        assert_eq!(serde_json::from_value::<World>(v.clone()).unwrap(), w);
+        let l: Legacy = serde_json::from_value(v).unwrap();
+        assert_eq!((l.weather,l.hour,l.minute,l.second,l.ms_per_minute,l.ambient),(2,9,1,2,0,false));
+        assert_eq!(w.weather_segment.unwrap().fraction(),0.0);
+        let mid = w.advanced(std::time::Duration::from_millis(750));
+        assert_eq!(mid.hour,9);
+        assert_eq!(mid.weather_segment.unwrap().fraction(),0.5);
+        assert_eq!(mid.advanced(std::time::Duration::from_secs(8)).weather_segment.unwrap().fraction(),1.0);
     }
 }

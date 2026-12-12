@@ -1488,6 +1488,14 @@ pub mod entity {
     pub fn unpin_map_entity(m: &Mod, p0: i32) -> Option<()> {
         m.call(crate::natives::entity::_UNPIN_MAP_ENTITY, &Args::new().int(p0)).map(|_| ())
     }
+    /// `void _SET_ENTITY_ANGULAR_VELOCITY(Entity entity, Vector3 angularVelocity)`
+    pub fn set_entity_angular_velocity(m: &Mod, entity: Guid, angularvelocity: Vector3) -> Option<()> {
+        m.call(crate::natives::entity::_SET_ENTITY_ANGULAR_VELOCITY, &Args::new().guid(entity).vector(angularvelocity)).map(|_| ())
+    }
+    /// `Vector3 _GET_ENTITY_ANGULAR_VELOCITY(Entity entity)`
+    pub fn get_entity_angular_velocity(m: &Mod, entity: Guid) -> Option<Vector3> {
+        m.call(crate::natives::entity::_GET_ENTITY_ANGULAR_VELOCITY, &Args::new().guid(entity)).map(|r| r.vector())
+    }
 }
 
 /// The `EVENT` namespace.
@@ -3021,6 +3029,10 @@ pub mod misc {
     /// `bool _SHOULD_USE_METRIC_WEIGHT()`
     pub fn should_use_metric_weight(m: &Mod) -> Option<bool> {
         m.call(crate::natives::misc::_SHOULD_USE_METRIC_WEIGHT, &Args::new()).map(|r| r.bool())
+    }
+    /// `void _REQUEST_STORY_RESUME(uint32_t mode)`
+    pub fn request_story_resume(m: &Mod, mode: u32) -> Option<()> {
+        m.call(crate::natives::misc::_REQUEST_STORY_RESUME, &Args::new().uint(mode)).map(|_| ())
     }
 }
 
@@ -4986,6 +4998,12 @@ pub mod ped {
     pub fn create_ped_2(m: &Mod, model: u64, pos: Vector3, heading: f32, p3: bool, p4: bool, p5: u64, p6: Vector3, p7: bool, p8: Vector3, p9: i32) -> Option<u64> {
         m.call(crate::natives::ped::_CREATE_PED_2, &Args::new().u64(model).vector(pos).float(heading).bool(p3).bool(p4).u64(p5).vector(p6).bool(p7).vector(p8).int(p9)).map(|r| r.0[0])
     }
+    /// `void _SET_PED_DENSITY_MULTIPLIER_THIS_FRAME(float density)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_ped_density_multiplier_this_frame(m: &Mod, density: f32) -> Option<()> {
+        m.call(crate::natives::ped::_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, &Args::new().float(density)).map(|_| ())
+    }
 }
 
 /// The `PERSCHAR` namespace.
@@ -5336,6 +5354,10 @@ pub mod player {
     /// `void _SPECIAL_ABILITY_SET_DISABLED(Entity p0, int p1, int p2)`
     pub fn special_ability_set_disabled(m: &Mod, p0: Guid, p1: i32, p2: i32) -> Option<()> {
         m.call(crate::natives::player::_SPECIAL_ABILITY_SET_DISABLED, &Args::new().guid(p0).int(p1).int(p2)).map(|_| ())
+    }
+    /// `void _SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER(float cap)`
+    pub fn set_max_ambient_ped_density_multiplier(m: &Mod, cap: f32) -> Option<()> {
+        m.call(crate::natives::player::_SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER, &Args::new().float(cap)).map(|_| ())
     }
 }
 
@@ -7257,6 +7279,34 @@ pub mod vehicle {
     /// `float _GET_VEHICLE_DOOR_ANGLE_RATIO(Vehicle vehicle, int door)`
     pub fn get_vehicle_door_angle_ratio(m: &Mod, vehicle: Guid, door: i32) -> Option<f32> {
         m.call(crate::natives::vehicle::_GET_VEHICLE_DOOR_ANGLE_RATIO, &Args::new().guid(vehicle).int(door)).map(|r| r.float())
+    }
+    /// `bool IS_THIS_MODEL_A_CAR(uint64_t model)`
+    pub fn is_this_model_a_car(m: &Mod, model: u64) -> Option<bool> {
+        m.call(crate::natives::vehicle::IS_THIS_MODEL_A_CAR, &Args::new().u64(model)).map(|r| r.bool())
+    }
+    /// `bool IS_THIS_MODEL_A_HELI(uint64_t model)`
+    pub fn is_this_model_a_heli(m: &Mod, model: u64) -> Option<bool> {
+        m.call(crate::natives::vehicle::IS_THIS_MODEL_A_HELI, &Args::new().u64(model)).map(|r| r.bool())
+    }
+    /// `bool IS_THIS_MODEL_A_PLANE(uint64_t model)`
+    pub fn is_this_model_a_plane(m: &Mod, model: u64) -> Option<bool> {
+        m.call(crate::natives::vehicle::IS_THIS_MODEL_A_PLANE, &Args::new().u64(model)).map(|r| r.bool())
+    }
+    /// `bool IS_THIS_MODEL_A_JETSKI(uint64_t model)`
+    pub fn is_this_model_a_jetski(m: &Mod, model: u64) -> Option<bool> {
+        m.call(crate::natives::vehicle::IS_THIS_MODEL_A_JETSKI, &Args::new().u64(model)).map(|r| r.bool())
+    }
+    /// `void SET_HELI_BLADES_FULL_SPEED(Vehicle vehicle)`
+    pub fn set_heli_blades_full_speed(m: &Mod, vehicle: Guid) -> Option<()> {
+        m.call(crate::natives::vehicle::SET_HELI_BLADES_FULL_SPEED, &Args::new().guid(vehicle)).map(|_| ())
+    }
+    /// `void SET_HELI_BLADES_SPEED(Vehicle vehicle, float speed)`
+    pub fn set_heli_blades_speed(m: &Mod, vehicle: Guid, speed: f32) -> Option<()> {
+        m.call(crate::natives::vehicle::SET_HELI_BLADES_SPEED, &Args::new().guid(vehicle).float(speed)).map(|_| ())
+    }
+    /// `void _SET_VEHICLE_DENSITY_MULTIPLIER_CAP(float cap)`
+    pub fn set_vehicle_density_multiplier_cap(m: &Mod, cap: f32) -> Option<()> {
+        m.call(crate::natives::vehicle::_SET_VEHICLE_DENSITY_MULTIPLIER_CAP, &Args::new().float(cap)).map(|_| ())
     }
 }
 

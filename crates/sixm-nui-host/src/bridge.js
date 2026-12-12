@@ -10,9 +10,12 @@ Object.defineProperty(window, '__sixmReply', {value: (id, data) => {
   pending.delete(id);clearTimeout(p.timer);
   p.resolve(new Response(JSON.stringify(data), {status:200,headers:{'Content-Type':'application/json'}}));
 }});
+function isCallback(method, u) {
+  return method === 'POST' && (u.origin === origin || u.origin === 'https://'+name.toLowerCase() || u.origin === 'http://'+name.toLowerCase());
+}
 window.fetch = async function(input, init) {
   const r = new Request(input,init), u = new URL(r.url);
-  if (r.method !== 'POST' || (u.origin !== origin && u.origin !== 'https://'+name.toLowerCase())) return rawFetch(r);
+  if (!isCallback(r.method, u)) return rawFetch(r);
   const route = u.pathname.slice(1);
   if (!/^[a-z0-9_.-]{1,96}$/i.test(route) || route === '.' || route === '..' || u.search || u.hash) throw new TypeError('Invalid NUI callback route');
   if (pending.size >= 64) throw new Error('Too many pending callbacks');
@@ -24,6 +27,52 @@ window.fetch = async function(input, init) {
     try {window.ipc.postMessage(JSON.stringify({id,route,data}));}
     catch(error){clearTimeout(timer);pending.delete(id);reject(error);}
   });
+};
+
+// jQuery and older pages post with XMLHttpRequest: the same callbacks, over
+// the fetch above. Every other request is the browser's own.
+const RawXHR = window.XMLHttpRequest;
+window.XMLHttpRequest = class XMLHttpRequest extends RawXHR {
+  #call = null;
+  open(method, url, ...rest) {
+    let u = null;
+    try { u = new URL(url, location.href); } catch { /* the browser says why */ }
+    this.#call = u && isCallback(String(method).toUpperCase(), u) ? {url: u.href, state: 1, status: 0, text: ''} : null;
+    if (!this.#call) return super.open(method, url, ...rest);
+    this.dispatchEvent(new Event('readystatechange'));
+  }
+  setRequestHeader(key, value) { if (!this.#call) super.setRequestHeader(key, value); }
+  overrideMimeType(type) { if (!this.#call) super.overrideMimeType(type); }
+  send(body) {
+    const call = this.#call;
+    if (!call) return super.send(body);
+    const end = (status, text, event) => {
+      if (this.#call !== call || call.state === 4) return;
+      Object.assign(call, {state: 4, status, text});
+      for (const e of ['readystatechange', event, 'loadend']) this.dispatchEvent(new ProgressEvent(e));
+    };
+    window.fetch(call.url, {method: 'POST', body: body == null ? '' : String(body)})
+      .then(async r => end(r.status, await r.text(), 'load')).catch(() => end(0, '', 'error'));
+  }
+  abort() {
+    if (!this.#call) return super.abort();
+    this.#call = null;
+    this.dispatchEvent(new ProgressEvent('abort'));
+  }
+  getAllResponseHeaders() { return this.#call ? 'content-type: application/json\r\n' : super.getAllResponseHeaders(); }
+  getResponseHeader(key) {
+    return this.#call ? (String(key).toLowerCase() === 'content-type' ? 'application/json' : null) : super.getResponseHeader(key);
+  }
+  get readyState() { return this.#call ? this.#call.state : super.readyState; }
+  get status() { return this.#call ? this.#call.status : super.status; }
+  get statusText() { return this.#call ? (this.#call.status === 200 ? 'OK' : '') : super.statusText; }
+  get responseText() { return this.#call ? this.#call.text : super.responseText; }
+  get responseURL() { return this.#call ? this.#call.url : super.responseURL; }
+  get response() {
+    if (!this.#call) return super.response;
+    if (this.responseType !== 'json') return this.#call.text;
+    try { return JSON.parse(this.#call.text); } catch { return null; }
+  }
 };
 
   // Controller actions arrive only from the focused SixM pane. This helper
@@ -191,7 +240,7 @@ window.fetch = async function(input, init) {
     const title=document.createElement('strong');title.textContent=overlay.getAttribute('aria-label');
     const list=document.createElement('div');
     Object.assign(list.style,{display:'grid',gap:'3px',maxHeight:'min(54vh,380px)',overflowY:'auto',margin:'10px 0'});
-    const help=document.createElement('small');help.textContent='D-pad / stick: move   A: confirm   B: cancel';
+    const help=document.createElement('small');help.textContent='Click one, or D-pad / stick: move   A: confirm   B: cancel';
     sheet.append(title,list,help);overlay.append(sheet);document.body.append(overlay);
     const p={field,overlay,choices,index:Math.max(0,choices.indexOf(field.selectedIndex)),handle:null};
     picker=p;
@@ -218,6 +267,8 @@ window.fetch = async function(input, init) {
         e.stopPropagation();e.preventDefault();p.handle(e.key==='Escape'?'back':e.key.slice(5).toLowerCase());
       }
     });
+    // Beside the list: nothing is chosen.
+    overlay.addEventListener('mousedown',e=>{if(e.target===overlay){e.preventDefault();closePicker();}});
     setIndex(p.index);
   }
   function bind(root,options={}){
@@ -252,7 +303,7 @@ window.fetch = async function(input, init) {
       else move(root,action,active,first);
     }
   });
-  Object.defineProperty(window,'SixMPad',{value:Object.freeze({bind,openKeyboard,dismiss(commit=false,restore=true){
+  Object.defineProperty(window,'SixMPad',{value:Object.freeze({bind,openKeyboard,pick(el){if(!picker&&el?.matches('select')&&visible(el))openPicker(el);},dismiss(commit=false,restore=true){
     if(picker)closePicker(commit,restore);else dismiss(commit,restore);
   }})});
 })();

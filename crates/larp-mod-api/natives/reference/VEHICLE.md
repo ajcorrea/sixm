@@ -257,10 +257,10 @@
 | EADD6B39D749F8B8 |  | slots `v i q` -> `q` |  | title+0x4a89190 |
 | E540D30EBBB22BDE |  | slots `v i` -> `q` |  | title+0x4a891e0 |
 | A48BC4EA86630383 | IS_THIS_MODEL_A_BOAT | bool IS_THIS_MODEL_A_BOAT(Any p0) | db | title+0x4a897e0 |
-| 53852E42645E00E9 |  | slots `q` -> `q` |  | title+0x4a89840 |
-| 6241EB3F464A92E9 |  | slots `q` -> `q` |  | title+0x4a898a0 |
-| B9874E62FB539C94 |  | slots `q` -> `q` |  | title+0x4a89900 |
-| 535078529427C5E3 |  | slots `q` -> `q` |  | title+0x4a89960 |
+| 53852E42645E00E9 | IS_THIS_MODEL_A_CAR | bool IS_THIS_MODEL_A_CAR(uint64_t model) | ours | title+0x4A89840. True when the 64-bit model is a car. Alphabetical between IS_THIS_MODEL_A_BOAT and IS_THIS_MODEL_A_TRAIN. Checked live 2026-12-11 (seasparrow heli, dodo plane, bombora boat, default car). |
+| 6241EB3F464A92E9 | IS_THIS_MODEL_A_HELI | bool IS_THIS_MODEL_A_HELI(uint64_t model) | ours | title+0x4A898A0. True when the 64-bit model is a helicopter. Alphabetical between IS_THIS_MODEL_A_BOAT and IS_THIS_MODEL_A_TRAIN. Checked live 2026-12-11 (seasparrow heli, dodo plane, bombora boat, default car). |
+| B9874E62FB539C94 | IS_THIS_MODEL_A_JETSKI | bool IS_THIS_MODEL_A_JETSKI(uint64_t model) | ours | title+0x4A89900. True when the 64-bit model is a jetski (IS_THIS_MODEL_A_BOAT is true for jetskis too). Alphabetical between IS_THIS_MODEL_A_HELI and IS_THIS_MODEL_A_PLANE. Checked live 2026-12-11 (seashark true, dodo false). |
+| 535078529427C5E3 | IS_THIS_MODEL_A_PLANE | bool IS_THIS_MODEL_A_PLANE(uint64_t model) | ours | title+0x4A89960. True when the 64-bit model is a plane. Alphabetical between IS_THIS_MODEL_A_BOAT and IS_THIS_MODEL_A_TRAIN. Checked live 2026-12-11 (seasparrow heli, dodo plane, bombora boat, default car). |
 | EAFCEB0E8164EABF |  | slots `q` -> `q` |  | title+0x4a899c0 |
 | 3E120E8B03F73707 | IS_THIS_MODEL_A_TRAIN | bool IS_THIS_MODEL_A_TRAIN(Any p0) | db | title+0x4a89a20 |
 | 1595C752D7F33290 |  | slots `v` -> `q` |  | title+0x4a89a80 |
@@ -381,8 +381,8 @@
 | 0E6AB09603F21411 |  | slots `f` -> `-` |  | title+0x4a8faf0 |
 | 4F5D183C846CFE99 |  | slots `v i i i` -> `-` |  | title+0x4a8fb40 |
 | 214452E3787C9FCD |  | slots `v i` -> `-` |  | title+0x4a8fba0 |
-| EF04CB3267A60B06 |  | slots `v` -> `-` |  | title+0x4a8fc00 |
-| A8495F4E84092CC4 |  | slots `v f` -> `-` |  | title+0x4a8fc60 |
+| EF04CB3267A60B06 | SET_HELI_BLADES_FULL_SPEED | void SET_HELI_BLADES_FULL_SPEED(Vehicle vehicle) | ours | title+0x4A8FC00. Spins a helicopter's blades up to full speed at once. Between SET_FORCE_VEHICLE_ENGINE_DAMAGE_BY_BULLET and SET_MISSION_TRAIN_AS_NO_LONGER_NEEDED in handler order. Checked live 2026-12-12: a parked heli copy's still rotor turned. |
+| A8495F4E84092CC4 | SET_HELI_BLADES_SPEED | void SET_HELI_BLADES_SPEED(Vehicle vehicle, float speed) | ours | title+0x4A8FC60. Sets a helicopter's blade speed (0 to 1). Right after SET_HELI_BLADES_FULL_SPEED in handler order. Checked live 2026-12-12: 0.0 stopped a spinning rotor. |
 | C29302BCC12E9057 |  | slots `v i` -> `-` |  | title+0x4a8fcc0 |
 | FED1D54B28B0B6C3 |  | slots `v i` -> `-` |  | title+0x4a8fd20 |
 | 4234BF4A3F9303AB |  | slots `i i` -> `-` |  | title+0x4a8fd80 |
@@ -485,7 +485,7 @@
 | 10BB3CFC3250A9D5 |  | slots `v i i i i` -> `-` |  | title+0x4a927b0 |
 | DD0FC4180A6C4582 |  | slots `v i` -> `-` |  | title+0x4a92830 |
 | 900563B76B45FEF7 |  | slots `v f` -> `-` |  | title+0x4a92890 |
-| 5500241FDEFFE663 |  | slots `f` -> `-` |  | title+0x4a928f0 |
+| 5500241FDEFFE663 | _SET_VEHICLE_DENSITY_MULTIPLIER_CAP | void _SET_VEHICLE_DENSITY_MULTIPLIER_CAP(float cap) | ours | title+0x4A928F0 -> 0x3109200/0x3109210. Caps ambient traffic, moving (title+0xA4A7D1C) and parked (title+0xA4A7D24), until set again: unlike the *_THIS_FRAME multipliers the game never resets it. 0 = no new ambient cars; 1 = the game's own. Checked live 2026-12-12 (both floats took 0.5, then 1.0). Found by GotTwoApples' traffic notes. |
 | 48E24B3273B0167D |  | slots `f` -> `-` |  | title+0x4a92940 |
 | 03D84ECC9F9C8B14 | SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME | void SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(float p0) | db | title+0x4a92990 |
 | 0EF09C0BCE05C4AD |  | slots `v i` -> `-` |  | title+0x4a929e0 |

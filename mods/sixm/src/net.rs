@@ -64,6 +64,15 @@ static SHOTS: AtomicU32 = AtomicU32::new(0);
 const RETRY_FIRST: Duration = Duration::from_secs(2);
 const RETRY_MOST: Duration = Duration::from_secs(30);
 
+/// The next number for something we send in order, after `prev`: the
+/// clock in 10 ms steps, so it goes on rising over a reload or a restart.
+/// Counted from 1 again, every other game took ours as old (it kept our
+/// last number) and froze our puppet until it caught up (2026-12-12).
+pub(crate) fn rising_seq(prev: u32) -> u32 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| (d.as_millis() / 10) as u32);
+    if now.wrapping_sub(prev).wrapping_sub(1) < u32::MAX / 2 { now } else { prev.wrapping_add(1) }
+}
+
 pub fn name(m: &Mod) -> String {
     std::fs::read_to_string(m.data_dir().join("name.txt")).ok().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "player".into())
 }
@@ -78,6 +87,9 @@ pub fn set_name(m: &Mod, name: &str) -> Result<String, String> {
     Ok(format!("name set to {name} (takes effect at the next connect)"))
 }
 
+// Session ids must not bind the next server to the previous world's handles.
+static CLEAR_ON_TICK: AtomicBool = AtomicBool::new(false);
+
 pub fn connect(m: &Mod, addr: &str) -> Result<String, String> {
     connect_pinned(m, addr, None)
 }
@@ -85,9 +97,15 @@ pub fn connect(m: &Mod, addr: &str) -> Result<String, String> {
 /// As [`connect`], to a server whose certificate must have `pin` as its
 /// fingerprint (joined from the list).
 pub fn connect_pinned(m: &Mod, addr: &str, pin: Option<&str>) -> Result<String, String> {
-    disconnect();
+    if disconnect() {
+        // The old receiver is gone; it can no longer deliver its disconnect event.
+        CLEAR_ON_TICK.store(true, Ordering::Release);
+    }
+    *AUTOJOIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     net().pin = pin.map(str::to_owned);
     let said = open(m, addr)?;
+    let _ = std::fs::create_dir_all(m.data_dir());
+    let _ = std::fs::write(m.data_dir().join(LAST_FILE), match pin { Some(p) => format!("{addr} {p}"), None => addr.to_owned() });
     let mut n = net();
     n.server = Some(addr.to_owned());
     n.retry = None;
@@ -102,6 +120,9 @@ fn open(m: &Mod, addr: &str) -> Result<String, String> {
     let pin = net().pin.clone();
     let client = Client::connect_pinned(addr, &name, identity, pin.as_deref()).map_err(|e| e.to_string())?;
     DELIVERY.lock().unwrap_or_else(|e| e.into_inner()).start(None);
+    // Mutes use this server's session numbers, not global player identities.
+    #[cfg(windows)]
+    crate::voice::new_session();
     net().client = Some(client);
     let checked = if pin.is_some() { ", checking its certificate" } else { "" };
     Ok(format!("connecting to {addr} as {name} ({}){checked}", &key[..8]))
@@ -128,17 +149,70 @@ pub fn away(m: &Mod) {
         };
         let _ = std::fs::write(m.data_dir().join(REJOIN_FILE), note);
     }
+    crate::ending::left();
     if let Some(c) = client {
         c.close_for_now();
     }
 }
 
-/// At load: back into the server a reload left, with the same id.
+/// The server last joined, `addr [pin]`: joined again when the game starts.
+const LAST_FILE: &str = "last-server.txt";
+/// Present: no join at start (`mod sixm autojoin off`).
+const NO_AUTOJOIN_FILE: &str = "no-autojoin.txt";
+/// The server to join once our player is in the world.
+static AUTOJOIN: Mutex<Option<String>> = Mutex::new(None);
+
+/// `mod sixm autojoin [on|off]`.
+pub fn set_autojoin(m: &Mod, on: Option<bool>) -> String {
+    let off = m.data_dir().join(NO_AUTOJOIN_FILE);
+    match on {
+        Some(true) => { let _ = std::fs::remove_file(&off); }
+        Some(false) => { let _ = std::fs::create_dir_all(m.data_dir()); let _ = std::fs::write(&off, "off"); }
+        None => {}
+    }
+    let last = std::fs::read_to_string(m.data_dir().join(LAST_FILE)).ok().and_then(|l| l.split_whitespace().next().map(str::to_owned));
+    format!("joining the last server at start: {}{}", if off.exists() { "off" } else { "on" },
+        last.map_or(String::new(), |a| format!(" (last: {a})")))
+}
+
+/// Once the world is up (our ped there, the screen faded in): into the
+/// last server, unless already in one.
+fn autojoin_tick(m: &Mod) {
+    let note = {
+        let a = AUTOJOIN.lock().unwrap_or_else(|e| e.into_inner());
+        match a.as_ref() { Some(n) => n.clone(), None => return }
+    };
+    if net().client.is_some() {
+        *AUTOJOIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
+    if game::player_ped(m).is_none() || !world::screen_faded_in(m) {
+        return;
+    }
+    *AUTOJOIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut parts = note.split_whitespace();
+    let addr = parts.next().unwrap_or_default().to_owned();
+    match connect_pinned(m, &addr, parts.next()) {
+        Ok(said) => m.log(&format!("net: joining the last server: {said}")),
+        Err(e) => m.log(&format!("net: no join of the last server {addr}: {e}")),
+    }
+}
+
+/// At load: back into the server a reload left, with the same id; else, at
+/// a game's start, the last server joined, once the world is up.
 pub fn rejoin(m: &Mod) {
     let path = m.data_dir().join(REJOIN_FILE);
     let fresh = std::fs::metadata(&path).and_then(|md| md.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < REJOIN_WITHIN);
     let note = std::fs::read_to_string(&path).ok().map(|a| a.trim().to_owned());
     let _ = std::fs::remove_file(&path);
+    if !fresh || note.as_ref().is_none_or(|a| a.is_empty()) {
+        let last = std::fs::read_to_string(m.data_dir().join(LAST_FILE)).ok().map(|a| a.trim().to_owned()).filter(|a| !a.is_empty());
+        if let Some(last) = last.filter(|_| !m.data_dir().join(NO_AUTOJOIN_FILE).exists()) {
+            m.log("net: will join the last server once the world is up");
+            *AUTOJOIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(last);
+        }
+        return;
+    }
     if let (true, Some(note)) = (fresh, note.filter(|a| !a.is_empty())) {
         let mut parts = note.split_whitespace();
         let addr = parts.next().unwrap_or_default().to_owned();
@@ -149,15 +223,31 @@ pub fn rejoin(m: &Mod) {
     }
 }
 
+/// Out of the server, and not back in by ourselves.
+pub fn leave_for_good(m: &Mod) {
+    *AUTOJOIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    disconnect_and_clear(m);
+}
+
 pub fn disconnect_and_clear(m: &Mod) -> bool {
     let was = disconnect();
+    clear_replicas(m);
+    was
+}
+
+/// Everything the server's world put in ours goes: players' puppets, shared
+/// cars and people, damage and fight state. After a dropped connection the
+/// ids they were kept under mean nothing (a restarted server numbers them
+/// anew), so keeping them left each car and person twice once it sent them
+/// again (2026-12-12).
+fn clear_replicas(m: &Mod) {
     puppets::purge_streamed(m);
     objects::clear(m);
     crate::damage::clear();
+    npcs::release_population(m);
     npcs::clear();
     combat::reset();
     combat::disconnected(m);
-    was
 }
 
 /// `f` with the client, if there is one.
@@ -185,6 +275,7 @@ pub fn disconnect() -> bool {
         n.pin = None;
         n.client.take()
     };
+    crate::ending::left();
     match c {
         Some(c) => {
             c.close();
@@ -235,6 +326,11 @@ fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Option<PlayerS
             }
             if let Some(r) = world::rotation(m, v) {
                 (s.pitch, s.roll) = (r.x, r.y);
+                // An aircraft's heading is its rotation's yaw: the flat
+                // heading flips half round past straight up (a loop).
+                if crate::flight::flies(m, s.vehicle) {
+                    s.heading = r.z.rem_euclid(360.0);
+                }
             }
         }
         None => {
@@ -316,6 +412,9 @@ fn vehicle_sample(m: &Mod, v: larp_mod_api::Guid, time: u32) -> Option<PlayerSta
     s.seat = -1;
     if let Some(r) = world::rotation(m, v) {
         (s.pitch, s.roll) = (r.x, r.y);
+        if crate::flight::flies(m, s.vehicle) {
+            s.heading = r.z.rem_euclid(360.0);
+        }
     }
     Some(s)
 }
@@ -400,6 +499,8 @@ fn loopback(m: &Mod, mut view: larp_net::View) -> larp_net::View {
 /// Logs the client's events, sends the player's state 20 times a second
 /// (and records it, if recording) and steers the puppets.
 pub fn tick(m: &Mod) {
+    if CLEAR_ON_TICK.swap(false, Ordering::AcqRel) { clear_replicas(m); }
+    autojoin_tick(m);
     let mut n = net();
     let mut dropped = None;
     if let Some(client) = n.client.as_ref() {
@@ -422,6 +523,14 @@ pub fn tick(m: &Mod) {
                 // The server may keep story players and free roam apart.
                 client.emit("sixm:mode", vec![crate::story::active(m).into()]);
                 crate::stats::event(format!("ev=join build={}", crate::update::BUILD));
+                for line in crate::ending::joined(client.farewell()) {
+                    crate::stats::event(line);
+                }
+                crate::titlecrash::watch_native_faults();
+                if let Some((name, line)) = crate::titlecrash::pending() {
+                    crate::stats::event(line);
+                    crate::titlecrash::mark_sent(&name);
+                }
                 let scope = n.server.as_deref().map(|a| crate::fatal::scope(a, n.pin.as_deref()));
                 let report = scope.as_deref().and_then(crate::fatal::pending).or_else(crate::crash::pending);
                 DELIVERY.lock().unwrap_or_else(|e| e.into_inner()).start(report);
@@ -471,8 +580,10 @@ pub fn tick(m: &Mod) {
                 }
                 Event::Joined(_) | Event::Left(_) => console::line(m, &format!("{e}"), larp_mod_api::Tone::Dim),
                 Event::Disconnected(why) => {
+                    crate::menu::join_dropped(why);
                     console::line(m, &format!("{e}"), larp_mod_api::Tone::Warn);
                     dropped = Some(why.clone());
+                    crate::ending::link_lost();
                 }
                 _ => {}
             }
@@ -512,6 +623,10 @@ pub fn tick(m: &Mod) {
             m.notify(&format!("sixm: disconnected ({why}); trying again in {} s", wait.as_secs()), 5000);
             n.retry = Some((Instant::now() + wait, wait));
         }
+        drop(n);
+        clear_replicas(m);
+        m.log("net: connection dropped; the shared world's copies cleared");
+        n = net();
     }
     if let Some((at, wait)) = n.retry
         && Instant::now() >= at
@@ -534,11 +649,11 @@ pub fn tick(m: &Mod) {
             }
         }
     }
-    if n.client.as_ref().is_some_and(|c| c.view().id.is_some()) && n.retry.is_some_and(|(at, _)| at > Instant::now() + RETRY_MOST) {
+    let connected = n.client.as_ref().is_some_and(Client::joined);
+    if connected && n.retry.is_some_and(|(at, _)| at > Instant::now() + RETRY_MOST) {
         // In again (or in for a while): the next drop starts from the first wait.
         n.retry = None;
     }
-    let connected = n.client.as_ref().is_some_and(|c| c.view().id.is_some());
     if connected && game::player_ped(m).is_some_and(|p| world::shooting(m, p)) {
         SHOT.store(true, Ordering::Relaxed);
         let n = SHOTS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -577,11 +692,13 @@ pub fn tick(m: &Mod) {
         }
     }
     if let Some(mut state) = snapshot {
-        n.seq = n.seq.wrapping_add(1);
+        n.seq = rising_seq(n.seq);
         state.seq = n.seq;
+        static SENT: AtomicU32 = AtomicU32::new(0);
+        let sent = SENT.fetch_add(1, Ordering::Relaxed) + 1;
         if connected && let Some(c) = n.client.as_ref() {
-            if n.seq == 1 || n.seq % 600 == 0 {
-                m.log(&format!("net: sending our position, number {}: ({:.1}, {:.1}, {:.1})", n.seq, state.pos[0], state.pos[1], state.pos[2]));
+            if sent == 1 || sent % 600 == 0 {
+                m.log(&format!("net: sending our position, number {sent}: ({:.1}, {:.1}, {:.1})", state.pos[0], state.pos[1], state.pos[2]));
             }
             c.send_state(state);
         }
@@ -589,7 +706,7 @@ pub fn tick(m: &Mod) {
             let s = state;
             let _ = writeln!(
                 file,
-                "{},{:.3},{:.3},{:.3},{:.2},{:.3},{},{:x},{:.2},{:.2},{}",
+                "{},{:.3},{:.3},{:.3},{:.2},{:.3},{},{:x},{:.2},{:.2},{},{:.3},{:.3},{:.3}",
                 began.elapsed().as_millis(),
                 s.pos[0],
                 s.pos[1],
@@ -600,7 +717,10 @@ pub fn tick(m: &Mod) {
                 s.vehicle,
                 s.pitch,
                 s.roll,
-                s.seat
+                s.seat,
+                s.velocity[0],
+                s.velocity[1],
+                s.velocity[2]
             );
             *points += 1;
         }
@@ -620,20 +740,25 @@ pub fn tick(m: &Mod) {
     let view = loopback(m, client.view());
     let local = game::player_ped(m).and_then(|p| world::model_of(m, p)).unwrap_or(world::PLAYER_MODEL_FALLBACK);
     let shared = objects::vehicles(&view);
-    let mut hits = puppets::tick(m, &view, local, &shared);
-    crate::nameplates::draw(m, &view);
+    // Each part timed: a 7 s tick (2026-12-11) could not say which part.
+    let mut hits = crate::timed(m, "net/puppets", || puppets::tick(m, &view, local, &shared));
+    crate::timed(m, "net/nameplates", || crate::nameplates::draw(m, &view));
     crate::recorder::sample(m, &view);
-    crate::vehtrace::report();
+    crate::timed(m, "net/vehtrace", crate::vehtrace::report);
     if view.id.is_some() {
         if !crate::story::active(m) {
-            hits.extend(puppets::tick_npcs(m, &view));
+            hits.extend(crate::timed(m, "net/npc_clones", || puppets::tick_npcs(m, &view)));
         }
         combat::hits_given(client, &hits);
-        combat::tick(m, client, &view);
-        objects::tick(m, client, &view);
-        npcs::tick(m, client, &view);
-        // puppets::tick already drives engine-native animation. Do not send or
-        // apply protocol 11 raw bone frames: no rig identity travels with them.
+        crate::timed(m, "net/combat", || combat::tick(m, client, &view));
+        crate::timed(m, "net/objects", || objects::tick(m, client, &view));
+        crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
+        crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
+        // Bodies: each pose names its rig and goes only on a puppet of the
+        // same one; the others keep the engine's own animation.
+        if let Some(me) = game::player_ped(m) {
+            crate::pose::tick(m, me, client, &view);
+        }
     }
 }
 
@@ -656,6 +781,11 @@ pub fn record(m: &Mod, what: &str) -> Result<String, String> {
     n.record = Some((file, Instant::now(), 0, path.clone()));
     Ok(format!("recording to {path} (`mod sixm record stop` ends it)"))
 }
+
+/// Presence includes a client still connecting; joined means admission succeeded.
+pub fn has_client() -> bool { net().client.is_some() }
+
+pub fn joined() -> bool { net().client.as_ref().is_some_and(Client::joined) }
 
 pub fn view() -> Option<larp_net::View> {
     net().client.as_ref().map(Client::view)
@@ -731,4 +861,20 @@ pub fn report_now(m: &Mod) -> Result<String, String> {
     let count = lines.len();
     send_flight(m, client, "manual", lines, "report");
     Ok(format!("sent the last {count} lines of what this game saw to the server (game-world numbers only; a game sends one every 30 s)"))
+}
+
+#[cfg(test)]
+mod seq_tests {
+    use super::rising_seq;
+
+    #[test]
+    fn a_number_after_a_restart_is_still_newer() {
+        let first = rising_seq(0);
+        let next = rising_seq(first);
+        assert!(next.wrapping_sub(first) >= 1 && next.wrapping_sub(first) < u32::MAX / 2);
+        // A restarted sender (prev 0 again) still sends past the old one.
+        assert!(rising_seq(0).wrapping_sub(first) < u32::MAX / 2);
+        // Numbers from the future (another clock) are passed by one.
+        assert_eq!(rising_seq(first.wrapping_add(1000)), first.wrapping_add(1001));
+    }
 }

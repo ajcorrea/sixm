@@ -23,6 +23,25 @@ pub(super) const CONTACT_EMPTY_BYTES: [u8; 18] = [
     0x4D, 0x8D, 0x8C, 0x3E, 0x10, 0x1C, 0, 0, // normal per-part continuation
 ];
 
+/// A state machine's running update uses the object at its +780h, calls four
+/// helpers, then uses it again without looking: a read of 0 at title+0x812893
+/// (2026-12-12, in a car as ~30 shared people and cars went away).
+pub(super) const LINK_AT: usize = 0x81_2884;
+pub(super) const LINK_BYTES: [u8; 24] = [
+    0x48, 0x8B, 0x8E, 0x80, 7, 0, 0, // mov rcx,[rsi+780h]
+    0x48, 0x8D, 0x7C, 0x24, 0x20, // lea rdi,[rsp+20h]
+    0x48, 0x89, 0xFA, // mov rdx,rdi
+    0x48, 0x8B, 0x01, // mov rax,[rcx]
+    0xFF, 0x90, 0xB0, 0, 0, 0, // call [rax+B0h]
+];
+/// Where the same update goes when the object is gone before it starts: it
+/// clears its flag, moves to its last state and returns. It needs RSI only.
+pub(super) const LINK_GONE: usize = 0x81_299C;
+pub(super) const LINK_GONE_BYTES: [u8; 26] = [
+    0x80, 0xA6, 4, 8, 0, 0, 0xDF, 0x48, 0x89, 0xF1, 0x66, 0xBA, 4, 0,
+    0xE8, 0xB1, 0x0C, 0, 0, 0x31, 0xFF, 0xE9, 0x52, 0xFF, 0xFF, 0xFF,
+];
+
 pub(super) const VEHICLE_AT: usize = 0x35F_43BA;
 pub(super) const COLLISION_AT: usize = 0x505_AC22;
 pub(super) const COLLISION_BYTES: [u8; 19] = [
@@ -124,6 +143,79 @@ pub(super) fn contact(resume: usize, empty: usize, sampler: usize) -> Vec<u8> {
     let fallback = code.len();
     near_target(&mut code, absent, fallback);
     code.extend_from_slice(&jump(empty));
+    code
+}
+
+/// The linked object, looked at again after the helpers ([`LINK_AT`]).
+pub(super) fn link(resume: usize, gone: usize) -> Vec<u8> {
+    let mut code = LINK_BYTES[..7].to_vec();
+    code.extend_from_slice(&[0x48, 0x85, 0xC9]); // test rcx,rcx
+    let absent = conditional(&mut code, 0x84);
+    code.extend_from_slice(&LINK_BYTES[7..]);
+    code.extend_from_slice(&jump(resume));
+    let fallback = code.len();
+    near_target(&mut code, absent, fallback);
+    code.extend_from_slice(&jump(gone));
+    code
+}
+
+/// Unloading the world (a save loaded, or the mode changed) destroys a list
+/// of objects one by one. Destroying one can take others on the list with
+/// it, and the title stops (`int3` at title+810BC2) when it reaches one that
+/// is gone: seen 2026-12-08 and 2026-12-12, loading a save from free roam.
+/// The guard makes the title's own check and leaves a gone object be.
+pub(super) const DESTROY_AT: usize = 0x81_0BB0;
+pub(super) const DESTROY_BYTES: [u8; 19] = [
+    0x56, 0x57, 0x53, // push rsi; push rdi; push rbx
+    0x48, 0x83, 0xEC, 0x30, // sub rsp,30h
+    0x89, 0xCE, // mov esi,ecx
+    0xE8, 0x22, 0x5A, 0x75, 0x04, // call 4F665E0 (is it registered?)
+    0x84, 0xC0, 0x75, 0x01, 0xCC, // test al,al; jne +1; int3
+];
+pub(super) const REGISTERED: usize = 0x4F6_65E0;
+
+/// `resume` is what follows [`DESTROY_BYTES`]; `registered` the title's check.
+pub(super) fn destroy(resume: usize, registered: usize) -> Vec<u8> {
+    let mut code = DESTROY_BYTES[..9].to_vec();
+    code.extend_from_slice(&[0x48, 0xB8]); // mov rax,registered
+    code.extend_from_slice(&(registered as u64).to_le_bytes());
+    code.extend_from_slice(&[0xFF, 0xD0, 0x84, 0xC0]); // call rax; test al,al
+    let gone = conditional(&mut code, 0x84);
+    code.extend_from_slice(&jump(resume));
+    let out = code.len();
+    near_target(&mut code, gone, out);
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5F, 0x5E, 0xC3]);
+    code
+}
+
+/// A character's ground check gathers the contacts under the feet (a list
+/// and its count at +1Eh), then takes the nearest. Teleported at that moment,
+/// the list was already gone and the count was not: a read of 30h at
+/// title+33ADB05 (2026-12-12). No list is taken for no contacts, which the
+/// check has its own way out for.
+pub(super) const GROUND_AT: usize = 0x33A_E923;
+pub(super) const GROUND_BYTES: [u8; 21] = [
+    0x0F, 0xB7, 0x5E, 0x1E, // movzx ebx,word [rsi+1Eh]
+    0x66, 0x85, 0xDB, // test bx,bx
+    0x0F, 0x84, 0xA3, 0, 0, 0, // je 33AE9D3
+    0x80, 0xBC, 0x24, 0xD8, 0, 0, 0, 0, // cmp byte [rsp+D8h],0
+];
+pub(super) const GROUND_NONE: usize = 0x33A_E9D3;
+pub(super) const GROUND_NONE_BYTES: [u8; 6] = [0x66, 0x85, 0xDB, 0x0F, 0x95, 0xC0]; // test bx,bx; setne al
+
+/// `resume` follows [`GROUND_BYTES`] and reads the flags of their `cmp`.
+pub(super) fn ground(resume: usize, none: usize) -> Vec<u8> {
+    let mut code = GROUND_BYTES[..7].to_vec();
+    let no_count = conditional(&mut code, 0x84);
+    code.extend_from_slice(&[0x48, 0x83, 0x3E, 0x00]); // cmp qword [rsi],0
+    let no_list = conditional(&mut code, 0x84);
+    code.extend_from_slice(&GROUND_BYTES[13..]);
+    code.extend_from_slice(&jump(resume));
+    let out = code.len();
+    near_target(&mut code, no_count, out);
+    near_target(&mut code, no_list, out);
+    code.extend_from_slice(&[0x31, 0xDB]); // xor ebx,ebx
+    code.extend_from_slice(&jump(none));
     code
 }
 
@@ -462,6 +554,75 @@ mod tests {
             let f: extern "system" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(self.0) };
             f(a, b)
         }
+    }
+
+    extern "system" fn link_place(me: *const usize, out: *mut [u32; 4]) {
+        unsafe { out.write([me.add(1).read() as u32, 2, 3, 4]); }
+    }
+
+    #[test]
+    fn a_link_gone_midway_takes_the_updates_own_way_out() {
+        // The real frame's scratch at +20h, with RSI and RDI kept.
+        let wrapper = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x48, 0x89, 0xCE];
+        let end = [0x48, 0x83, 0xC4, 0x48, 0x5F, 0x5E, 0xC3];
+        let valid = [&[0x48, 0x8B, 0x07][..], &end].concat(); // mov rax,[rdi]
+        // and byte [rsi+804h],DFh as the title has it; xor eax,eax.
+        let gone = [&LINK_GONE_BYTES[..7], &[0x31, 0xC0], &end].concat();
+        let h = Harness::new(&wrapper, &valid, &gone, link);
+        let mut table = [0usize; 0xB0 / 8 + 1];
+        table[0xB0 / 8] = link_place as *const () as usize;
+        let object = [table.as_ptr() as usize, 7];
+        let mut update = [0usize; 0x810 / 8];
+        update[0x780 / 8] = object.as_ptr() as usize;
+        update[0x800 / 8] = 0x21 << 32;
+        unsafe {
+            assert_eq!(h.call(update.as_mut_ptr() as usize, 0), (2 << 32) | 7);
+            assert_eq!(update.as_ptr().add(0x800 / 8).read_volatile(), 0x21 << 32);
+            update.as_mut_ptr().add(0x780 / 8).write_volatile(0);
+            assert_eq!(h.call(update.as_mut_ptr() as usize, 0), 0);
+            assert_eq!(update.as_ptr().add(0x800 / 8).read_volatile(), 0x01 << 32);
+        }
+    }
+
+    extern "system" fn registered(handle: u32) -> u8 {
+        u8::from(handle != 7)
+    }
+
+    #[test]
+    fn an_object_already_gone_is_left_be_and_the_next_is_destroyed() {
+        // What the title does on from its check, with its own frame's end:
+        // mov eax,esi; add rsp,30h; pop rbx; pop rdi; pop rsi; ret.
+        let on = [0x89, 0xF0, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5F, 0x5E, 0xC3];
+        let stub = |resume, _| destroy(resume, registered as *const () as usize);
+        let h = Harness::new(&[], &on, &[0xC3], stub);
+        assert_eq!(unsafe { h.call(7, 0) } & 0xFF, 0, "gone: the check's own no");
+        assert_eq!(unsafe { h.call(0xFB797, 0) }, 0xFB797);
+        assert_eq!(unsafe { h.call(0xFB798, 0) }, 0xFB798);
+    }
+
+    #[test]
+    fn a_ground_check_without_its_list_finds_no_ground() {
+        // rbx, rsi kept; rsi = the contacts; the second argument at +D8h,
+        // where the title's frame has its flag.
+        let wrapper = [
+            0x53, 0x56, 0x48, 0x81, 0xEC, 0xE8, 0, 0, 0, // push rbx; push rsi; sub rsp,E8h
+            0x48, 0x89, 0xCE, // mov rsi,rcx
+            0x88, 0x94, 0x24, 0xD8, 0, 0, 0, // mov [rsp+D8h],dl
+        ];
+        let end = [0x48, 0x81, 0xC4, 0xE8, 0, 0, 0, 0x5E, 0x5B, 0xC3];
+        // setne al; movzx eax,al; shl eax,16; or eax,ebx: the flag, the count.
+        let on = [&[0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0, 0xC1, 0xE0, 0x10, 0x09, 0xD8][..], &end].concat();
+        // The title's own way out, then movzx eax,al.
+        let none = [&GROUND_NONE_BYTES[..], &[0x0F, 0xB6, 0xC0], &end].concat();
+        let h = Harness::new(&wrapper, &on, &none, ground);
+        let list = [0u64; 8];
+        let contacts = |list: usize, count: u64| [list, 0, 0, (count << 48) as usize];
+        let call = |c: &[usize; 4], flag: usize| unsafe { h.call(c.as_ptr() as usize, flag) };
+        let at = list.as_ptr() as usize;
+        assert_eq!(call(&contacts(at, 3), 0), 3);
+        assert_eq!(call(&contacts(at, 3), 1), (1 << 16) | 3);
+        assert_eq!(call(&contacts(at, 0), 0), 0);
+        assert_eq!(call(&contacts(0, 3), 0), 0, "a count and no list");
     }
 
     static CONTACT_CALLS: AtomicUsize = AtomicUsize::new(0);

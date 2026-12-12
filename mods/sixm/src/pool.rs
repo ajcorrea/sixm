@@ -222,3 +222,147 @@ fn all(which: usize, strict: bool) -> Option<Vec<Guid>> {
     }
     (!strict || complete).then_some(found)
 }
+
+/// Runs `f` on `ped`'s pool item (its entity), under the lock natives take.
+pub fn with_item<T>(ped: Guid, f: impl FnOnce(usize) -> T) -> Option<T> {
+    let base = title()?;
+    // SAFETY: as `with_skeleton`: this build's functions, the pool walked
+    // under the lock natives take, and bounded.
+    unsafe {
+        let lock: extern "system" fn(usize) = std::mem::transmute(base + LOCK.0);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK.0);
+        let guid_of: extern "system" fn(usize, *mut u64, u32) = std::mem::transmute(base + GUID_OF.0);
+        lock(base + NATIVE_LOCK);
+        let mut found = None;
+        let pool = *((base + POOLS + PEDS * 8) as *const usize);
+        if pool != 0 {
+            let items = *(pool as *const usize);
+            let size = *((pool + 8) as *const u32) as usize;
+            let capacity = (*((pool + 12) as *const u32) as usize).min(MOST);
+            let flags = *((pool + 40) as *const *const u32);
+            let mask = *((pool + 48) as *const u32);
+            for i in 0..capacity {
+                if *flags.add(i) & mask != mask {
+                    continue;
+                }
+                let mut guid = [0u64; 2];
+                guid_of(items + i * size, guid.as_mut_ptr(), 2);
+                if guid[0] == ped.low && guid[1] == ped.high {
+                    found = Some(items + i * size);
+                    break;
+                }
+            }
+        }
+        let out = found.map(f);
+        unlock(base + NATIVE_LOCK);
+        out
+    }
+}
+
+
+/// Runs `f(title base)` with the title's native lock held (the lock natives
+/// run under). `None` when the title or its lock functions do not check out.
+pub(crate) fn with_native_lock<T>(f: impl FnOnce(usize) -> T) -> Option<T> {
+    let base = title()?;
+    // SAFETY: title() verified the lock entry points.
+    unsafe {
+        let lock: extern "system" fn(usize) = std::mem::transmute(base + LOCK.0);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK.0);
+        lock(base + NATIVE_LOCK);
+        let out = f(base);
+        unlock(base + NATIVE_LOCK);
+        Some(out)
+    }
+}
+
+/// Recheck guarded entry bytes without calling the target.
+pub(crate) fn matches_code(rva: usize, bytes: &[u8]) -> bool {
+    let Some(at) = title().and_then(|base| base.checked_add(rva)) else { return false };
+    !bytes.is_empty() && readable(at, bytes.len())
+        // SAFETY: the byte range in the build-checked title is readable.
+        && unsafe { std::slice::from_raw_parts(at as *const u8, bytes.len()) } == bytes
+}
+
+/// A fresh engine receipt names a pool item, not a script handle.
+#[allow(dead_code)]
+pub(crate) enum CreatedKind { Ped, Vehicle }
+
+fn item_slot(items: usize, stride: usize, capacity: usize, item: usize) -> Option<usize> {
+    if items == 0 || stride == 0 || capacity == 0 || capacity > MOST {
+        return None;
+    }
+    // A malformed pool must not wrap the range back into low memory.
+    items.checked_add(stride.checked_mul(capacity)?)?;
+    let offset = item.checked_sub(items)?;
+    if offset % stride != 0 || offset / stride >= capacity {
+        return None;
+    }
+    Some(offset / stride)
+}
+
+/// Resolve a verified creation receipt without scanning unrelated entities.
+///
+/// # Safety
+/// Use only on the game thread outside the native lock. The caller must hold
+/// an engine lifetime proof that this exact incarnation reached the active
+/// pool and cannot be freed/reused through this call. A raw callback pointer
+/// carried to a later tick is not such a proof.
+#[allow(dead_code)]
+pub(crate) unsafe fn guid_for_created(kind: CreatedKind, item: usize) -> Option<Guid> {
+    let base = title()?;
+    let which = match kind { CreatedKind::Ped => PEDS, CreatedKind::Vehicle => VEHICLES };
+    let entry = base.checked_add(POOLS + which * 8)?;
+    if !readable(entry, size_of::<usize>()) {
+        return None;
+    }
+    // SAFETY: title() verified the three entry points. The caller guarantees
+    // thread and incarnation; the lock protects the active pool and flags.
+    unsafe {
+        let lock: extern "system" fn(usize) = std::mem::transmute(base + LOCK.0);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK.0);
+        let guid_of: extern "system" fn(usize, *mut u64, u32) = std::mem::transmute(base + GUID_OF.0);
+        lock(base + NATIVE_LOCK);
+        let out = (|| {
+            let pool = (entry as *const usize).read();
+            if pool % std::mem::align_of::<usize>() != 0 || !readable(pool, 52) { return None; }
+            let items = (pool as *const usize).read();
+            let stride = ((pool + 8) as *const u32).read() as usize;
+            let capacity = ((pool + 12) as *const u32).read() as usize;
+            let flags = ((pool + 40) as *const usize).read();
+            let mask = ((pool + 48) as *const u32).read();
+            let slot = item_slot(items, stride, capacity, item)?;
+            let flag = flags.checked_add(slot.checked_mul(size_of::<u32>())?)?;
+            if mask == 0 || flags == 0 || flag % std::mem::align_of::<u32>() != 0 || !readable(flag, size_of::<u32>())
+                || (flag as *const u32).read() & mask != mask
+            {
+                return None;
+            }
+            if !readable(item, size_of::<usize>()) { return None; }
+            let mut words = [0u64; 2];
+            guid_of(item, words.as_mut_ptr(), 2);
+            let guid = Guid { low: words[0], high: words[1] };
+            guid.is_some().then_some(guid)
+        })();
+        unlock(base + NATIVE_LOCK);
+        out
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn checked_pool_slot_requires_an_exact_bounded_item_base() {
+    assert_eq!(item_slot(0x20000, 0x80, 3, 0x20100), Some(2));
+    assert_eq!(item_slot(0x20000, 0x80, 3, 0x20101), None);
+    assert_eq!(item_slot(0x20000, 0x80, 3, 0x20180), None);
+    assert_eq!(item_slot(0x20000, 0x80, 3, 0x10000), None);
+    assert_eq!(item_slot(0x20000, 0, 3, 0x20000), None);
+    assert_eq!(item_slot(0x20000, 0x80, MOST + 1, 0x20000), None);
+    assert_eq!(item_slot(usize::MAX - 16, 0x80, 3, usize::MAX - 16), None);
+}
+
+/// Whether `n` bytes at `at` can be read (committed, not guarded).
+pub fn readable(at: usize, n: usize) -> bool {
+    at > 0x1_0000
+        && at < 0x7FFF_FFFF_0000
+        && query(at).is_some_and(|r| r.state == 0x1000 && r.protect & 0x101 == 0 && r.protect & 0x66 != 0 && at + n <= r.base + r.size)
+}

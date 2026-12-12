@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::identity::Identity;
+use crate::meet::Ways;
+use crate::socket::Shared;
 use crate::proto::{Bundle, ClientMsg, Impact, ResourceRef, DEFAULT_PORT, Datagram, NetObject, ObjectKind, PlayerInfo, PlayerState, ServerMsg, VERSION, World, read_msg, write_msg};
 use crate::{Error, tls};
 #[path="ped_tag.rs"] mod ped_tag;
@@ -21,6 +23,11 @@ pub enum Event {
     Connected { id: u32, players: usize },
     Refused(String),
     Disconnected(String),
+    /// The server is on this PC or in this home: joined there directly.
+    Near,
+    /// Its router lets no one in by itself: an introducer opened the way
+    /// ([`crate::meet`]). The connection itself is direct.
+    Led,
     Joined(PlayerInfo),
     Left(u32),
     /// Player `from` pinged us (answered already).
@@ -70,6 +77,8 @@ impl std::fmt::Display for Event {
             Event::Bundle(b) => write!(f, "resource {} came ({} files, {} bytes)", b.name, b.files.len(), b.size()),
             Event::Script { name, args } => write!(f, "event {name} ({} args)", args.len()),
             Event::Notice(text) => write!(f, "server: {text}"),
+            Event::Led => write!(f, "led to the server: connected to it directly"),
+            Event::Near => write!(f, "this server is on your own network: joining it directly"),
             Event::World(w) => write!(f, "world {:02}:{:02}, weather {:08x}, ambient {}", w.hour, w.minute, w.weather, if w.ambient { "on" } else { "off" }),
             Event::Impact { from, impact } => write!(f, "#{from}: {:?} on {:?} for {}", impact.kind, impact.target, impact.damage),
             Event::Melee { from, target: Some(t) } => write!(f, "#{from} swings at #{t}"),
@@ -114,10 +123,17 @@ pub struct View {
     pub look_received: HashMap<u32, Instant>,
     /// The server's world as last sent, and when it came ([`View::world_now`]).
     pub world: Option<(World, Instant)>,
+    /// One-way transit correction applied to the weather anchor.
+    pub weather_transit_ms: u64,
+    /// Server monotonic milliseconds minus elapsed local milliseconds since first sample.
+    pub weather_clock_offset_ms: i64,
+    pub weather_origin: Option<Instant>,
     /// The shared objects, by id.
     pub objects: BTreeMap<u32, NetObject>,
     /// Each object's latest state from its owner, and when it came.
     pub object_states: HashMap<u32, (PlayerState, Instant)>,
+    /// Each shared ped's latest body pose: its count, its bytes, when it came.
+    pub object_poses: HashMap<u32, (u32, std::sync::Arc<[u8]>, Instant)>,
     /// Each object's last [`HISTORY`] states, as [`View::history`] (NPC
     /// clones play them back the way puppets do).
     pub object_history: HashMap<u32, std::collections::VecDeque<(PlayerState, Instant)>>,
@@ -128,6 +144,64 @@ pub struct View {
 }
 
 impl View {
+    // Unreliable frames may straddle a reliable leave, join or zone change.
+    fn clear_peer_samples(&mut self, id: u32) {
+        self.states.remove(&id);
+        self.history.remove(&id);
+        self.poses.remove(&id);
+        self.looks.remove(&id);
+        self.look_variants.remove(&id);
+        self.look_received.remove(&id);
+        self.player_rtt.remove(&id);
+        self.voice.retain(|frame| frame.0 != id);
+    }
+
+    fn heard_voice(&mut self, id: u32, seq: u32, frame: &[u8]) {
+        if !self.players.contains_key(&id) { return; }
+        self.voice.push_back((id, seq, frame.into(), Instant::now()));
+        while self.voice.len() > 512 { self.voice.pop_front(); }
+    }
+
+    fn heard_pose(&mut self, id: u32, seq: u32, bytes: &[u8]) {
+        if self.players.contains_key(&id) && self.poses.get(&id).is_none_or(|p| in_order(p.0, seq, p.2)) {
+            self.poses.insert(id, (seq, bytes.into(), Instant::now()));
+        }
+    }
+
+    fn heard_motion(&mut self, id: u32, state: PlayerState, object: bool) {
+        let (states, history) = if object {
+            if !self.objects.contains_key(&id) { return; }
+            (&mut self.object_states, &mut self.object_history)
+        } else {
+            if !self.players.contains_key(&id) { return; }
+            (&mut self.states, &mut self.history)
+        };
+        if states.get(&id).is_some_and(|(s, at)| !in_order(s.seq, state.seq, *at)) { return; }
+        let now = Instant::now();
+        states.insert(id, (state, now));
+        let h = history.entry(id).or_default();
+        h.push_back((state, now));
+        while h.len() > HISTORY { h.pop_front(); }
+    }
+
+    /// Limit step corrections on delayed snapshots, never across epochs.
+    fn record_world(&mut self, mut w: World, now: Instant) {
+        self.weather_transit_ms = self.server_rtt.map_or(0, |r| (r.as_millis() / 2).min(1000) as u64);
+        if let Some(t) = &mut w.weather_segment {
+            let observed = t.sample_ms.saturating_add(self.weather_transit_ms);
+            t.sample_ms = if let Some((old, at)) = self.world.and_then(|(w, at)| w.weather_segment.map(|s| (s, at))) {
+                if old.epoch == t.epoch {
+                    let predicted = old.sample_ms.saturating_add(now.saturating_duration_since(at).as_millis() as u64);
+                    observed.clamp(predicted.saturating_sub(25), predicted.saturating_add(25))
+                } else { observed }
+            } else { observed };
+            let local = now.saturating_duration_since(*self.weather_origin.get_or_insert(now)).as_millis();
+            self.weather_clock_offset_ms = (i128::from(t.sample_ms) - local as i128)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        }
+        self.world = Some((w, now));
+    }
+
     /// The server's world now: as last sent, its clock run on since.
     pub fn world_now(&self) -> Option<World> {
         self.world.map(|(w, at)| w.advanced(at.elapsed()))
@@ -141,6 +215,7 @@ enum Cmd {
     Ping(u32),
     State(PlayerState),
     Pose(u32, Vec<u8>),
+    ObjectPose(u32, u32, Vec<u8>),
     Voice(u32, Vec<u8>),
     Msg(ClientMsg),
     Object(u32, PlayerState),
@@ -148,7 +223,42 @@ enum Cmd {
     Away,
 }
 
+/// Says goodbye for a game that is ending, from whichever thread ends it, which
+/// may have crashed while holding any lock: [`Farewell::say`] takes no memory
+/// and waits for no lock of ours.
+#[derive(Default)]
+pub struct Farewell {
+    code: std::sync::atomic::AtomicU64,
+    asked: tokio::sync::Notify,
+    /// The server has it.
+    said: std::sync::atomic::AtomicBool,
+    /// The connection is over, so it cannot be said.
+    over: std::sync::atomic::AtomicBool,
+}
+
+impl Farewell {
+    const NO_CODE: u64 = u64::MAX;
+
+    /// Tells the server the game ends with exit code `code`; whether it had
+    /// it within `wait`.
+    pub fn say(&self, code: Option<u32>, wait: Duration) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        self.code.store(code.map_or(Self::NO_CODE, u64::from), Release);
+        self.asked.notify_one();
+        let until = Instant::now() + wait;
+        while Instant::now() < until && !self.said.load(Acquire) && !self.over.load(Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.said.load(Acquire)
+    }
+
+    fn code(&self) -> Option<u32> {
+        u32::try_from(self.code.load(std::sync::atomic::Ordering::Acquire)).ok()
+    }
+}
+
 pub struct Client {
+    farewell: Arc<Farewell>,
     runtime: Option<tokio::runtime::Runtime>,
     cmd: mpsc::UnboundedSender<Cmd>,
     events: Mutex<std::sync::mpsc::Receiver<Event>>,
@@ -167,7 +277,10 @@ pub fn resolve(addr: &str) -> Result<SocketAddr, Error> {
     } else {
         format!("{addr}:{DEFAULT_PORT}")
     };
-    with_port.to_socket_addrs().map_err(|e| Error::Io(format!("{addr}: {e}")))?.next().ok_or_else(|| Error::Io(format!("{addr}: no address")))
+    let all: Vec<SocketAddr> = with_port.to_socket_addrs().map_err(|e| Error::Io(format!("{addr}: {e}")))?.collect();
+    // Servers listen on IPv4: a name with both (`localhost` is one) is taken
+    // at that one.
+    all.iter().find(|a| a.is_ipv4()).or(all.first()).copied().ok_or_else(|| Error::Io(format!("{addr}: no address")))
 }
 
 impl Client {
@@ -183,12 +296,24 @@ impl Client {
         Self::connect_with_capabilities(addr, name, identity, fingerprint, Some(true))
     }
 
+    /// As [`Client::connect_pinned`], asking `ways` for the way in.
+    #[cfg(test)]
+    pub(crate) fn connect_ways(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, ways: Ways) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, fingerprint, Some(true), true, ways)
+    }
+
     pub(crate) fn connect_with_capabilities(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, outfits: Option<bool>) -> Result<Client, Error> {
         Self::connect_caps(addr,name,identity,fingerprint,outfits,true)
     }
 
     pub(crate) fn connect_caps(addr:&str,name:&str,identity:Identity,fingerprint:Option<&str>,outfits:Option<bool>,street:bool)->Result<Client,Error>{
-        let to = resolve(addr)?;
+        Self::connect_by(addr, name, identity, fingerprint, outfits, street, Ways::usual())
+    }
+
+    fn connect_by(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, outfits: Option<bool>, street: bool, ways: Ways) -> Result<Client, Error> {
+        // An invite code names the server, not where it is.
+        let code = crate::meet::read_code(addr);
+        let to = if code.is_some() { None } else { Some(resolve(addr)?) };
         let pin = fingerprint.map(|f| f.trim().to_ascii_lowercase()).filter(|f| !f.is_empty());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -198,20 +323,28 @@ impl Client {
             .map_err(|e| Error::Io(e.to_string()))?;
         let (cmd, rx) = mpsc::unbounded_channel();
         let (etx, erx) = std::sync::mpsc::channel();
-        let view = Arc::new(Mutex::new(View { status: format!("connecting to {to}"), ..View::default() }));
+        let view = Arc::new(Mutex::new(View { status: format!("connecting to {}", code.clone().unwrap_or_else(|| addr.to_owned())), ..View::default() }));
         let (v, name) = (view.clone(), name.to_owned());
+        let farewell = Arc::new(Farewell::default());
+        let bye = farewell.clone();
         runtime.spawn(async move {
-            let why = match run(to, name, identity, pin, outfits, street, rx, etx.clone(), v.clone()).await {
+            let why = match run((to, code, ways), name, identity, pin, outfits, street, rx, etx.clone(), v.clone(), bye.clone()).await {
                 Ok(why) => why,
                 Err(e) => e.to_string(),
             };
+            bye.over.store(true, std::sync::atomic::Ordering::Release);
             let mut v = lock(&v);
             v.status = format!("not connected: {why}");
             v.id = None;
             v.players.clear();
             let _ = etx.send(Event::Disconnected(why));
         });
-        Ok(Client { runtime: Some(runtime), cmd, events: Mutex::new(erx), view, removed: Mutex::new(std::collections::HashMap::new()) })
+        Ok(Client { farewell, runtime: Some(runtime), cmd, events: Mutex::new(erx), view, removed: Mutex::new(std::collections::HashMap::new()) })
+    }
+
+    /// For saying goodbye when the game ends ([`Farewell::say`]).
+    pub fn farewell(&self) -> Arc<Farewell> {
+        self.farewell.clone()
     }
 
     pub fn view(&self) -> View {
@@ -254,6 +387,13 @@ impl Client {
     /// Our ped's body pose, counted by `seq`.
     pub fn send_pose(&self, seq: u32, pose: Vec<u8>) {
         let _ = self.cmd.send(Cmd::Pose(seq, pose));
+    }
+
+    /// The body pose of a shared ped we own.
+    pub fn send_object_pose(&self, id: u32, seq: u32, pose: Vec<u8>) {
+        if pose.len() <= crate::proto::MAX_POSE {
+            let _ = self.cmd.send(Cmd::ObjectPose(id, seq, pose));
+        }
     }
 
     pub fn send_state(&self, state: PlayerState) {
@@ -376,11 +516,60 @@ fn lock(v: &Arc<Mutex<View>>) -> std::sync::MutexGuard<'_, View> {
     v.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Connects to a server not in this home: at its address, and if it doesn't
+/// answer soon, led there by an introducer (also while the first is still
+/// trying: whichever gets in first). Also says whether it was led.
+async fn reach(endpoint: &quinn::Endpoint, socket: &Arc<Shared>, to: Option<SocketAddr>, named: Option<String>, ways: &Ways) -> Result<(quinn::Connection, bool), Error> {
+    let io = |e: &dyn std::fmt::Display| Error::Io(e.to_string());
+    let direct = async {
+        let Some(to) = to else { return Err(None) };
+        let connecting = endpoint.connect(to, "sixm").map_err(|e| Some(io(&e)))?;
+        match tokio::time::timeout(Duration::from_secs(8), connecting).await {
+            Ok(r) => r.map(|c| (c, false)).map_err(|e| Some(io(&e))),
+            Err(_) => Err(None),
+        }
+    };
+    let led = async {
+        let Some(named) = named else { return Err(None) };
+        if to.is_some() {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }
+        let (at, fingerprint) = crate::meet::reach(socket, ways, &named).await.map_err(Some)?;
+        let connecting = endpoint.connect_with(tls::client_config_pinned(Some(fingerprint)).map_err(Some)?, at, "sixm").map_err(|e| Some(io(&e)))?;
+        match tokio::time::timeout(Duration::from_secs(8), connecting).await {
+            Ok(r) => r.map(|c| (c, true)).map_err(|e| Some(io(&e))),
+            Err(_) => Err(None),
+        }
+    };
+    tokio::pin!(direct, led);
+    let (mut no_direct, mut no_led) = (None, None);
+    loop {
+        tokio::select! {
+            r = &mut direct, if no_direct.is_none() => match r {
+                Ok(c) => return Ok(c),
+                Err(e) => no_direct = Some(e),
+            },
+            r = &mut led, if no_led.is_none() => match r {
+                Ok(c) => return Ok(c),
+                Err(e) => no_led = Some(e),
+            },
+            else => break,
+        }
+    }
+    // What its own address said counts most; by code there is only the other.
+    let why = match (to, no_direct.flatten(), no_led.flatten()) {
+        (_, Some(e), _) => return Err(e),
+        (None, None, Some(e)) => return Err(e),
+        _ => "the server didn't answer: it may be off, or a router isn't letting you through",
+    };
+    Err(Error::Io(why.into()))
+}
+
 /// Echo ticks (a second each) between automatic pings of every player.
 const AUTO_PING_EVERY: u32 = 3;
 
 async fn run(
-    to: SocketAddr,
+    (to, code, ways): (Option<SocketAddr>, Option<String>, Ways),
     name: String,
     identity: Identity,
     pin: Option<String>,
@@ -389,14 +578,48 @@ async fn run(
     mut cmd: mpsc::UnboundedReceiver<Cmd>,
     events: std::sync::mpsc::Sender<Event>,
     view: Arc<Mutex<View>>,
+    farewell: Arc<Farewell>,
 ) -> Result<String, Error> {
-    let bind: SocketAddr = if to.is_ipv6() { "[::]:0".parse().expect("address") } else { "0.0.0.0:0".parse().expect("address") };
-    let mut endpoint = quinn::Endpoint::client(bind).map_err(|e| Error::Io(e.to_string()))?;
+    let bind: SocketAddr = if to.is_some_and(|t| t.is_ipv6()) { "[::]:0".parse().expect("address") } else { "0.0.0.0:0".parse().expect("address") };
+    let socket = std::net::UdpSocket::bind(bind).and_then(|s| Shared::new(s, ways.test)).map_err(|e| Error::Io(e.to_string()))?;
+    let mut endpoint = socket.endpoint(None).map_err(|e| Error::Io(e.to_string()))?;
+    // Which server: its certificate, its code, or only an address.
+    let named = pin.clone().or(code);
+    let what = named.clone().or(to.map(|t| t.to_string())).unwrap_or_default();
     endpoint.set_default_client_config(tls::client_config_pinned(pin)?);
-    let conn = tokio::time::timeout(Duration::from_secs(8), endpoint.connect(to, "sixm").map_err(|e| Error::Io(e.to_string()))?)
-        .await
-        .map_err(|_| Error::Io(format!("no answer from {to} in 8 s")))?
-        .map_err(|e| Error::Io(e.to_string()))?;
+    // Is it here? Routers rarely lead their own internet address back in, so a
+    // server in this home is joined at its address in it.
+    let near = if ways.test || to.is_some_and(|t| crate::nearby::is_private(t.ip())) {
+        None
+    } else {
+        tokio::task::spawn_blocking(move || crate::nearby::ask(&what)).await.ok().and_then(|f| {
+            // Anyone on the network may answer: only the one asked for will do.
+            f.into_iter().find(|n| named.as_deref().is_none_or(|w| crate::meet::means(w, &n.listing.fingerprint)))
+        })
+    };
+    // Found by its code: the certificate it answers with is the one to have.
+    let near_pin = named.is_some().then(|| near.as_ref().map(|n| n.listing.fingerprint.clone())).flatten();
+    let near = near.and_then(|n| n.join.parse::<SocketAddr>().ok());
+    let mut conn = None;
+    if let Some(near) = near
+        && let Ok(config) = tls::client_config_pinned(near_pin)
+        && let Ok(connecting) = endpoint.connect_with(config, near, "sixm")
+        && let Ok(Ok(c)) = tokio::time::timeout(Duration::from_secs(3), connecting).await
+    {
+        let _ = events.send(Event::Near);
+        conn = Some(c);
+    }
+    let conn = match conn {
+        Some(c) => c,
+        None => {
+            let (c, led) = reach(&endpoint, &socket, to, named, &ways).await?;
+            if led {
+                let _ = events.send(Event::Led);
+            }
+            c
+        }
+    };
+    let to = conn.remote_address();
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
     write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, outfits, street:street.then_some(true) }).await?;
     let nonce = match read_msg::<ServerMsg>(&mut recv).await? {
@@ -412,9 +635,10 @@ async fn run(
     let (id, players) = match read_msg::<ServerMsg>(&mut recv).await? {
         Some(ServerMsg::Welcome { id, players, world, objects, resources,street_session }) => {
             let mut v = lock(&view);
-            v.world = Some((world, Instant::now()));
+            v.record_world(world, Instant::now());
             v.street_session=street_session.filter(|_|street);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
+            v.object_poses.clear();
             drop(v);
             let _ = events.send(Event::World(world));
             for o in objects {
@@ -443,8 +667,25 @@ async fn run(
     let mut ticks = 0u32;
     let mut echo = tokio::time::interval(Duration::from_secs(1));
     let mut incoming = crate::proto::reader::<ServerMsg>(recv);
+    // Big resources come on streams of their own. Ends with the connection.
+    let (big, told) = (conn.clone(), events.clone());
+    tokio::spawn(async move {
+        while let Ok(mut recv) = big.accept_uni().await {
+            if let Ok(Some(bundle)) = crate::proto::read_msg_within::<Bundle>(&mut recv, crate::proto::MAX_BUNDLE_MESSAGE).await {
+                let _ = told.send(Event::Bundle(bundle));
+            }
+        }
+    });
     let why = loop {
         tokio::select! {
+            _ = farewell.asked.notified() => {
+                let sent = write_msg(&mut send, &ClientMsg::Bye { code: farewell.code() }).await.is_ok();
+                let _ = send.finish();
+                if sent && send.stopped().await.is_ok() {
+                    farewell.said.store(true, std::sync::atomic::Ordering::Release);
+                }
+                break "the game is ending".to_owned();
+            }
             c = cmd.recv() => match c {
                 Some(Cmd::Ping(to)) => {
                     let nonce = next_nonce;
@@ -461,6 +702,9 @@ async fn run(
                 Some(Cmd::Pose(seq, pose)) => {
                     let _ = conn.send_datagram(crate::proto::encode_pose(0, seq, &pose).into());
                 }
+                Some(Cmd::ObjectPose(id, seq, pose)) => {
+                    let _ = conn.send_datagram(crate::proto::encode_object_pose(id, seq, &pose).into());
+                }
                 Some(Cmd::Msg(m)) => write_msg(&mut send, &m).await?,
                 Some(Cmd::Object(id, s)) => {
                     let _ = conn.send_datagram(Datagram::Object { id, state: s }.encode().into());
@@ -473,7 +717,7 @@ async fn run(
                     break "away".to_owned();
                 }
                 Some(Cmd::Close) | None => {
-                    let _ = write_msg(&mut send, &ClientMsg::Bye).await;
+                    let _ = write_msg(&mut send, &ClientMsg::Bye { code: None }).await;
                     let _ = send.finish();
                     // Closing the connection at once drops what is still unsent.
                     let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
@@ -487,11 +731,7 @@ async fn run(
                         // timed out keeps their id with no `Left`, and counts
                         // from zero again: what we kept would refuse it all.
                         let mut v = lock(&view);
-                        v.states.remove(&player.id);
-                        v.history.remove(&player.id);
-                        v.looks.remove(&player.id);
-                        v.look_variants.remove(&player.id);
-                        v.look_received.remove(&player.id);
+                        v.clear_peer_samples(player.id);
                         v.players.insert(player.id, player.clone());
                     }
                     let _ = events.send(Event::Joined(player));
@@ -499,12 +739,7 @@ async fn run(
                 Some(ServerMsg::Left { id }) => {
                     let mut v = lock(&view);
                     v.players.remove(&id);
-                    v.states.remove(&id);
-                    v.history.remove(&id);
-                    v.looks.remove(&id);
-                    v.look_variants.remove(&id);
-                    v.look_received.remove(&id);
-                    v.player_rtt.remove(&id);
+                    v.clear_peer_samples(id);
                     drop(v);
                     let _ = events.send(Event::Left(id));
                 }
@@ -525,7 +760,7 @@ async fn run(
                 Some(ServerMsg::Stopped { name }) => { let _ = events.send(Event::Stopped(name)); }
                 Some(ServerMsg::Bundle { bundle }) => { let _ = events.send(Event::Bundle(bundle)); }
                 Some(ServerMsg::World { world }) => {
-                    lock(&view).world = Some((world, Instant::now()));
+                    lock(&view).record_world(world, Instant::now());
                     let _ = events.send(Event::World(world));
                 }
                 Some(ServerMsg::Impact { from, impact }) => { let _ = events.send(Event::Impact { from, impact }); }
@@ -546,6 +781,10 @@ async fn run(
                 Some(ServerMsg::Object { mut object }) => {
                     let mut v=lock(&view);
                     let old=v.objects.get(&object.id).map(|o|(o.owner,o.tag));
+                    // The new owner has its own pose sequence.
+                    if old.is_some_and(|(owner, _)| owner != object.owner) {
+                        v.object_poses.remove(&object.id);
+                    }
                     object.tag=ped_tag::observed_tag(object.kind==ObjectKind::Ped,old,object.owner,object.tag);
                     v.objects.insert(object.id,object.clone());
                     drop(v);
@@ -555,6 +794,7 @@ async fn run(
                     let mut v = lock(&view);
                     v.objects.remove(&object);
                     v.object_states.remove(&object);
+                    v.object_poses.remove(&object);
                     v.object_history.remove(&object);
                     drop(v);
                     let _ = events.send(Event::Removed(object));
@@ -569,50 +809,28 @@ async fn run(
             d = conn.read_datagram() => match d {
                 Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
                     if let Some((from, seq, frame)) = crate::proto::decode_voice(&bytes) {
-                        let mut v = lock(&view);
-                        v.voice.push_back((from, seq, frame.into(), Instant::now()));
-                        // Nobody taking them: the oldest go.
-                        while v.voice.len() > 512 {
-                            v.voice.pop_front();
-                        }
+                        lock(&view).heard_voice(from, seq, frame);
                     }
                 }
                 Ok(bytes) if crate::proto::decode_pose(&bytes).is_some() => {
                     if let Some((from, seq, pose)) = crate::proto::decode_pose(&bytes) {
+                        lock(&view).heard_pose(from, seq, pose);
+                    }
+                }
+                Ok(bytes) if crate::proto::decode_object_pose(&bytes).is_some() => {
+                    if let Some((id, seq, pose)) = crate::proto::decode_object_pose(&bytes) {
                         let mut v = lock(&view);
-                        let newer = v.poses.get(&from).is_none_or(|p| seq > p.0 || p.0.wrapping_sub(seq) > u32::MAX / 2);
-                        if newer {
-                            v.poses.insert(from, (seq, pose.into(), Instant::now()));
+                        // A datagram can arrive before registration or after removal.
+                        let known = v.objects.get(&id).is_some_and(|o| o.kind == ObjectKind::Ped);
+                        let newer = v.object_poses.get(&id).is_none_or(|p| in_order(p.0, seq, p.2));
+                        if known && newer {
+                            v.object_poses.insert(id, (seq, pose.into(), Instant::now()));
                         }
                     }
                 }
                 Ok(bytes) => match Datagram::decode(&bytes) {
-                    Some(Datagram::State { from, state }) => {
-                        let mut v = lock(&view);
-                        let newer = v.states.get(&from).is_none_or(|(s, _)| state.seq > s.seq || s.seq.wrapping_sub(state.seq) > u32::MAX / 2);
-                        if newer {
-                            let now = Instant::now();
-                            v.states.insert(from, (state, now));
-                            let h = v.history.entry(from).or_default();
-                            h.push_back((state, now));
-                            while h.len() > HISTORY {
-                                h.pop_front();
-                            }
-                        }
-                    }
-                    Some(Datagram::Object { id, state }) => {
-                        let mut v = lock(&view);
-                        let newer = v.object_states.get(&id).is_none_or(|(s, _)| state.seq > s.seq || s.seq.wrapping_sub(state.seq) > u32::MAX / 2);
-                        if newer {
-                            let now = Instant::now();
-                            v.object_states.insert(id, (state, now));
-                            let h = v.object_history.entry(id).or_default();
-                            h.push_back((state, now));
-                            while h.len() > HISTORY {
-                                h.pop_front();
-                            }
-                        }
-                    }
+                    Some(Datagram::State { from, state }) => lock(&view).heard_motion(from, state, false),
+                    Some(Datagram::Object { id, state }) => lock(&view).heard_motion(id, state, true),
                     Some(Datagram::Echo { sent_micros, .. }) => {
                         let now = start.elapsed().as_micros() as u64;
                         lock(&view).server_rtt = Some(Duration::from_micros(now.saturating_sub(sent_micros)));
@@ -643,4 +861,93 @@ async fn run(
     conn.close(0u32.into(), b"bye");
     endpoint.wait_idle().await;
     Ok(why)
+}
+
+/// Whether `seq` comes after `last` (taken at `at`), counting round the
+/// wrap. A sender that started counting again (a reload, a restart) sends
+/// numbers that look old: once nothing newer has come for a second, its
+/// next one is taken, or its puppet froze until it caught up (2026-12-12).
+fn in_order(last: u32, seq: u32, at: Instant) -> bool {
+    seq.wrapping_sub(last).wrapping_sub(1) < u32::MAX / 2 || at.elapsed() >= RESTARTED_AFTER
+}
+const RESTARTED_AFTER: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    #[test]
+    fn membership_bounds_samples_and_a_rejoin_resets_pose_order() {
+        let mut v = View::default();
+        let id = 7;
+        let high = PlayerState { seq: 90, ..Default::default() };
+        v.heard_pose(id, 80, &[1]);
+        v.heard_motion(id, high, false);
+        v.heard_motion(id, high, true);
+        assert!(v.poses.is_empty() && v.history.is_empty() && v.object_history.is_empty());
+        v.players.insert(id, PlayerInfo { id, name: "Peer".into(), key: String::new() });
+        v.heard_motion(id, high, false);
+        v.heard_pose(id, 80, &[1]);
+        assert_eq!(v.history[&id].len(), 1);
+        assert_eq!(v.poses[&id].0, 80);
+        v.clear_peer_samples(id);
+        assert!(!v.poses.contains_key(&id) && !v.states.contains_key(&id) && !v.history.contains_key(&id));
+        v.heard_pose(id, 1, &[2]);
+        assert_eq!(v.poses[&id].0, 1);
+        v.players.remove(&id);
+        v.clear_peer_samples(id);
+        v.heard_motion(id, high, false);
+        v.heard_pose(id, 81, &[1]);
+        v.heard_voice(id, 1, &[1]);
+        assert!(v.voice.is_empty());
+        assert!(v.states.is_empty() && v.poses.is_empty());
+
+        let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None };
+        v.objects.insert(id, object);
+        v.heard_motion(id, high, true);
+        assert_eq!(v.object_history[&id].len(), 1);
+        v.objects.remove(&id);
+        v.object_states.remove(&id);
+        v.object_history.remove(&id);
+        v.heard_motion(id, high, true);
+        assert!(v.object_states.is_empty() && v.object_history.is_empty());
+    }
+
+    #[test]
+    fn numbers_round_the_wrap_and_a_restarted_sender() {
+        let fresh = Instant::now();
+        assert!(in_order(5, 6, fresh) && !in_order(6, 6, fresh) && !in_order(6, 5, fresh));
+        assert!(in_order(u32::MAX, 0, fresh));
+        // Counting from 1 again: refused while the old stream is fresh...
+        assert!(!in_order(1665, 1, fresh));
+        // ...taken once it has been quiet for a second.
+        let quiet = Instant::now() - Duration::from_millis(1100);
+        assert!(in_order(1665, 1, quiet));
+    }
+}
+
+#[cfg(test)]
+mod weather_clock_tests {
+    use super::*;
+    #[test]
+    fn mid_transition_arrival_drift_and_new_epoch() {
+        let t = Instant::now();
+        let segment = crate::proto::WeatherSegment { epoch: 3, revision:1, from:1,to:2,
+            start_ms:50_000,duration_ms:30_000,sample_ms:64_800 };
+        let mut w = World { weather:2, weather_segment:Some(segment), ..World::default() };
+        let mut a = View { server_rtt:Some(Duration::from_millis(400)), ..View::default() };
+        a.record_world(w,t);
+        let mut b = View::default();
+        w.weather_segment.as_mut().unwrap().sample_ms=65_000;
+        b.record_world(w,t+Duration::from_secs(850));
+        for view in [&a,&b] { assert_eq!(view.world.unwrap().0.weather_segment.unwrap().fraction(),0.5); }
+        w.weather_segment.as_mut().unwrap().sample_ms=65_400;
+        a.record_world(w,t+Duration::from_secs(1));
+        assert_eq!(a.world.unwrap().0.weather_segment.unwrap().sample_ms,65_975);
+        w.weather_segment.as_mut().unwrap().epoch=4;
+        w.weather_segment.as_mut().unwrap().sample_ms=0;
+        a.record_world(w,t+Duration::from_secs(2));
+        assert_eq!(a.world.unwrap().0.weather_segment.unwrap().sample_ms,200);
+    }
 }

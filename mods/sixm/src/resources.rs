@@ -77,6 +77,8 @@ enum Out {
     Command(String),
     /// A command line, to run once the calls are done.
     Execute(String),
+    /// A script's event for the other resources: whose, its name, its values.
+    Others(String, String, Vec<Json>),
 }
 
 struct Running {
@@ -224,6 +226,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             }
         }
 
+        crate::fivem::new_frame();
         rt.input(m);
         crate::nui::controller_tick(m);
         let names: Vec<String> = rt.running.keys().cloned().collect();
@@ -255,6 +258,29 @@ pub fn execute_line(line: &str) {
     with_rt(|rt| rt.shared.borrow_mut().out.push(Out::Execute(line.to_owned())));
 }
 
+/// Answers as `resource`'s page would (`mod sixm nui press`): tries a page's
+/// buttons without a mouse.
+pub fn press(resource: &str, route: &str, data: &str) -> Result<String, String> {
+    let data = if data.is_empty() { Json::Object(Default::default()) } else { serde_json::from_str(data).map_err(|e| e.to_string())? };
+    let answer: Rc<RefCell<Option<Result<Json, String>>>> = Rc::default();
+    let a = answer.clone();
+    let mut sent = Err(format!("{resource} isn't running"));
+    with_rt(|rt| {
+        if let Some(r) = rt.running.get(resource) {
+            sent = r.vm.dispatch_nui(route, &data, move |v| *a.borrow_mut() = Some(v)).map_err(|e| format!("{e:?}"));
+        }
+    });
+    sent?;
+    let said = answer.borrow().as_ref().map_or("no answer yet".into(), |v| format!("{v:?}"));
+    Ok(said)
+}
+
+/// What `code` gives in `resource`'s scripts (`mod sixm eval`), to see why
+/// one doesn't do what it should. Only this PC's own control file can ask.
+pub fn eval(resource: &str, code: &str) -> Result<String, String> {
+    with_rt(|rt| rt.running.get(resource).ok_or_else(|| format!("{resource} isn't running"))?.vm.eval(code).map(|v| v.to_string()))
+}
+
 /// Stops every resource (leaving a server, sixm unloading).
 pub fn stop_all(m: &Mod) {
     with_rt(|rt| {
@@ -262,8 +288,10 @@ pub fn stop_all(m: &Mod) {
         for n in names {
             rt.stop(m, &n);
         }
+        rt.player_blips.clear(m);
         rt.wanted.clear();
         rt.queue.clear();
+        crate::fivem::new_frame();
         rt.input(m);
         crate::nui::controller_tick(m);
         // Nothing is left to hand the keys back later: now, held or not.
@@ -319,6 +347,27 @@ fn key(name: &str) -> Option<u32> {
         "end" => vk::END,
         "shift" => vk::SHIFT,
         "ctrl" => vk::CTRL,
+        "insert" => vk::INSERT,
+        "delete" => vk::DELETE,
+        "capital" | "capslock" => 0x14,
+        "lalt" | "alt" => 0xA4,
+        "rshift" => 0xA1,
+        "rcontrol" => 0xA3,
+        "minus" => 0xBD,
+        "equals" => 0xBB,
+        "lbracket" => 0xDB,
+        "rbracket" => 0xDD,
+        "backslash" => 0xDC,
+        "semicolon" => 0xBA,
+        "apostrophe" => 0xDE,
+        "comma" => 0xBC,
+        "period" => 0xBE,
+        "numpadmultiply" => 0x6A,
+        "numpadadd" => 0x6B,
+        "numpadsubtract" => 0x6D,
+        "numpaddecimal" => 0x6E,
+        "numpaddivide" => 0x6F,
+        _ if n.len() == 7 && n.starts_with("numpad") && n.as_bytes()[6].is_ascii_digit() => 0x60 + u32::from(n.as_bytes()[6] - b'0'),
         "slash" | "/" => 0xBF,
         "grave" | "backquote" | "`" => 0xC0,
         _ if n.len() == 1 && n.chars().all(|c| c.is_ascii_alphanumeric()) => vk::key(n.chars().next()?),
@@ -487,7 +536,7 @@ impl Runtime {
         }
         if name == crate::playerblips::RESOURCE {
             s.player_blips = false;
-            self.player_blips.clear(m);
+            self.player_blips.retire(m);
         }
         s.capture.remove(name);
         s.text.remove(name);
@@ -554,9 +603,16 @@ impl Runtime {
                 })?;
             }
 
+            let fivem = self.fivem(m, &vm, &b)?;
             for path in &b.scripts {
                 let source = b.files.get(path).ok_or_else(|| format!("{path}: not sent"))?;
-                vm.load(path, source).map_err(|e| format!("{path}: {e}"))?;
+                if fivem { vm.load_fivem(path, source) } else { vm.load(path, source) }.map_err(|e| format!("{path}: {e}"))?;
+            }
+            if fivem {
+                let missing = vm.fivem_missing(b.scripts.iter().filter_map(|p| b.files.get(p)).map(String::as_str));
+                if !missing.is_empty() {
+                    m.log(&format!("resources: [{name}] uses what sixm doesn't have: {}", missing.join(", ")));
+                }
             }
             Ok(vm)
         })();
@@ -666,6 +722,13 @@ impl Runtime {
                         None => say(m, "not connected", Tone::Warn),
                     },
                     Out::Execute(line) => self.execute(m, &line),
+                    Out::Others(from, event, args) => {
+                        for (name, r) in self.running.iter().filter(|(n, _)| **n != from) {
+                            for e in r.vm.fire(&event, &args) {
+                                say(m, &format!("[{name}] {e}"), Tone::Warn);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -699,9 +762,30 @@ impl Runtime {
         self.shared.borrow_mut().out.push(Out::Command(line.to_owned()));
     }
 
+    /// Gives a FiveM resource (the server says it is one) what its scripts
+    /// expect. Whether it is one.
+    fn fivem(&self, m: &Mod, vm: &Vm, b: &Bundle) -> Result<bool, String> {
+        let Some(info) = b.files.get(sixm_script::fivem::INDEX) else { return Ok(false) };
+        let info = serde_json::from_str(info).map_err(|_| "its FiveM manifest can't be read")?;
+        let (shared, owner) = (self.shared.clone(), b.name.clone());
+        vm.function("__fivem", "others", move |lua, (event, args): (String, Variadic<Value>)| {
+            shared.borrow_mut().out.push(Out::Others(owner.clone(), event, to_json(lua, args)?));
+            Ok(())
+        })?;
+        // The name is the server's: only a plain one names a file.
+        if b.name.is_empty() || b.name.len() > 64 || !b.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+            return Err("its name is no plain word".into());
+        }
+        vm.fivem_kvp(m.data_dir().join("resources").join("kept").join(format!("{}.json", b.name.to_ascii_lowercase())))?;
+        let shared = self.shared.clone();
+        crate::fivem::enable(m, vm, &info, move || shared.borrow().me.as_ref().map(|(id, _)| *id))?;
+        Ok(true)
+    }
+
     /// The game's functions for a resource's scripts.
     fn api(&self, m: &Mod, vm: &Vm, b: &Bundle) -> Result<(), String> {
         let name = b.name.clone();
+        vm.function("", "IsTitleOverlayOpen", |_, ()| Ok(crate::map_visibility::open()))?;
         #[cfg(windows)]
         if name == larp_net::server::VOICE_RESOURCE {
             vm.function("voice", "wideband", move |_, ()| {

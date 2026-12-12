@@ -4,90 +4,135 @@ A sixm server is one program, `sixm-server.exe`. It needs no game, no GPU
 and no account: a spare PC or a small Windows VPS will do. Players join it
 from their game with sixm.
 
-## 1. Set it up
+## 1. Start it
 
-Unzip the sixm-server package into a folder of its own:
-
-```
-sixm-server/
-  sixm-server.exe
-  server.toml       # the settings
-  admins.txt        # who may run admin commands
-  start.bat         # starts the server in a window
-  resources/        # what makes your server's game
-    chat/
-    README.md       # how to write your own resources
-  HOSTING.md        # this file
-```
-
-Only have the program? Run `sixm-server init` in its folder: it writes
-`server.toml`, `admins.txt` and `resources/` (with the chat), and leaves
-alone any that are already there.
-
-Open `server.toml` and look it over: the name, the player limit, the time of
-day and weather. A setting can also be given as a flag
-(`sixm-server --max-players 10`), and a flag wins over the file;
-`sixm-server --help` lists them.
-
-## 2. Start it
-
-Double-click `start.bat` (or run `sixm-server` in a terminal in that
-folder). It prints the port, the certificate's fingerprint and the resources
-it started:
+Download `sixm-server-p<N>.zip` from the
+[releases](https://github.com/traidy2222/sixm/releases/latest), unzip it into
+a folder of its own and double-click `start.bat`. The first start asks two
+things:
 
 ```
-sixm-server on 0.0.0.0:30120 (UDP/QUIC); certificate sha256 9b61...
-chat 1.0 started: 1 server, 1 client scripts
+Who should be able to join your server?
+
+  1  home      - you, and people in your home
+  2  friends   - people you send an invite code to
+  3  everyone  - anyone: it goes on the public server list
+
+1, 2 or 3 [1]: 2
+Its name [my sixm server]: Beach Hangout
 ```
 
-Windows may ask whether to let it through the firewall: allow it on private
-networks (and public ones, if players will come from the internet).
+That is all. **You need no tunnel, proxy or domain, and nothing to set on your
+router.** If people outside may not get in all the same, the server says so and
+what to do (part 3).
+
+Windows may ask whether to let the server through the firewall: **allow it**,
+on private and public networks. Without that no one else gets in.
+
+Only have `sixm-server.exe`? Put it in a folder of its own and double-click
+it: it asks the same and writes the rest.
 
 The window is the server's **console**: type `help` there. Close the window
 or press Ctrl+C to stop it.
 
-The first start makes `sixm-server.key` and `sixm-server.cert`: the
-server's identity. Keep them (back them up): players' games and the list
+The folder then holds:
+
+```
+sixm-server/
+  sixm-server.exe
+  start.bat         # starts the server in a window
+  server.toml       # the settings (made at the first start)
+  admins.txt        # who may run admin commands
+  resources/        # what makes your server's game: the chat and more
+  sixm-server.key   # the server's identity, with sixm-server.cert
+  HOSTING.md        # this file
+```
+
+Keep the `.key` and `.cert` files (back them up): players' games and the list
 know your server by them. Don't share them.
 
-## 3. Let players reach it
+`server.toml` has the rest: the player limit, the time of day, the weather. A
+setting can also be given as a flag (`sixm-server --max-players 10`), and a
+flag wins over the file; `sixm-server --help` lists them.
 
-The server listens on **UDP port 30120** (`bind` in `server.toml`).
+## 2. Who can join
 
-- **Same network (LAN):** players connect to this PC's local address. Nothing
-  else to do.
-- **Internet, port forwarding:** on your router, forward UDP 30120 to this
-  PC. Players connect to your public address.
-- **Internet, no port forwarding** (a router you don't control, CGNAT): use a
-  UDP tunnel service, such as playit.gg. Make a UDP tunnel to
-  `127.0.0.1:30120`; it gives you an address like `something.at.ply.gg:12345`.
-  Put that in `server.toml` as `public` under `[list]`, so the list gives
-  players the tunnel's address and not yours.
+Type one of these into the running server; it changes at once and is kept in
+`server.toml`:
 
-## 4. Put it on the server list (optional)
+| | |
+|---|---|
+| `who home` | you, and people in your home |
+| `who friends` | also whoever you send your invite code to: `invite` shows it |
+| `who everyone` | also anyone: it is on the public server list |
+| `who` | who can join now, and what is in the way if something is |
 
-In `server.toml`:
+**You, and people in your home,** always find it under **F7** in the game,
+marked "your network", on the list or not. Your internet address often doesn't
+work from inside your own home; the game knows, and joins directly.
+
+**Friends elsewhere:** type `invite` and send them the line it shows, such as
+`connect sixm-k3f9-x2mq-7hpa`. They type it into the F8 console in the game.
+The code stays the same for as long as you keep the server's `.cert` file, also
+when your internet address changes, and it holds no address. Anyone who has it
+can join, so send it to people you want there.
+
+**Everyone:** the list is under F7 in every game and at
+<https://sixm-servers.vercel.app>. It gives players the address your server is
+reached at. How it looks there is in `server.toml`:
 
 ```toml
+who = "everyone"
+
 [list]
-enabled = true
 name = "Beach Hangout"
 description = "Chill free roam, EU"
 tags = ["eu", "chill"]
 story = true      # listed twice: "(free roam)" and "(story mode)"
-# public = "something.at.ply.gg:12345"   # with a tunnel
 ```
 
-Restart the server. It shows `listed: ...` once the list has it, or `not
-listed:` and why. It stays listed while it runs (a heartbeat every 30 s) and
-leaves the list when it stops. The list is at
-<https://sixm-servers.vercel.app>.
+## 3. How players get in, and when they can't
 
-## 5. How players join
+A home router lets no one in from outside on its own. The server gets players
+in two ways, by itself, and either is enough:
 
-In the game, with sixm loaded, from the F8 console:
-- `servers`, then `join 3`: a server from the list;
-- `connect 1.2.3.4` or `connect something.at.ply.gg:12345`: one by address.
+1. It asks the router to open the port (UPnP, as game consoles do), and closes
+   it again when it stops.
+2. Where the router won't, the public sixm server introduces each player to
+   you: it tells your server and their game where the other is, both write to
+   each other at the same moment, and both routers then let them through. The
+   game connects to your server **directly**; the public one carries none of the
+   play, and can't stand in for yours (games check your certificate).
+
+For this your server asks a STUN server (Cloudflare's, then Google's) which
+address it has outside, as voice chats do, and gives that address to the public
+sixm server, which gives it to a player who asks for yours. With `who home`
+none of this happens.
+
+`who` says what is in the way, if something is:
+
+- **A strict network, or a shared address** (some mobile and office internet
+  providers): the second way fails when both sides are strict. Turn on **UPnP**
+  in your router's settings, or forward **UDP** (not TCP) port 30120 to this PC
+  there. If your provider puts several homes behind one address, ask them for a
+  public IPv4 address; many give one for free.
+- **If neither helps,** a UDP tunnel such as playit.gg's still does: make one to
+  `127.0.0.1:30120`, and put the address it gives you into `server.toml`, under
+  `[list]`: `public = "something.at.ply.gg:12345"`. (Cloudflare's tunnels don't
+  carry games' UDP, and a domain doesn't help here.)
+- **All is well there, and still no one gets in:** Windows' firewall. Open
+  "Allow an app through Windows Firewall" and tick both boxes for
+  `sixm-server.exe`.
+- **Only some friends can't:** their sixm must be build 172 or newer.
+
+On a rented server (a VPS) there is no router to ask: set `open_port = false`
+and let UDP 30120 through its firewall.
+
+## 4. How players join
+
+In the game, with sixm loaded: **F7**, and pick a server. Or in the F8
+console, `connect` with an invite code (`connect sixm-k3f9-x2mq-7hpa`) or an
+address (`connect 1.2.3.4:30120`).
 
 From the website: the **Join** button opens the game, once a player has run
 `sixm-server links install` once.
@@ -115,7 +160,7 @@ existing registry stops startup, and failed writes refuse the join rather
 than silently losing a claim. Test with a separate local server folder
 before enabling this on your live server.
 
-## 6. Admins
+## 5. Admins
 
 An admin may run the restricted commands (such as `/say`, or any your
 resources make restricted). With the player in the server, type into the
@@ -132,19 +177,21 @@ admin remove alice
 across restarts and name changes. The console itself can always run
 everything.
 
-## 7. The console
+## 6. The console
 
 | | |
 |---|---|
+| `who`, `who home`, `who friends`, `who everyone` | who can join |
+| `invite` | the line to send a friend |
 | `players` | who is in |
 | `admin`, `admin add <player>`, `admin remove <player>` | admins |
-| `time 18:30`, `weather rain`, `weather none`, `ambient on\|off`, `world` | the world |
+| `time 18:30`, `weather rain` (fades in over 30 s), `weather instant rain`, `weather none`, `ambient on\|off`, `world` | the world |
 | `objects`, `remove <id>` | the shared cars and objects |
 | `resources` | the resources and whether they run |
 | `start <name>`, `stop <name>`, `restart <name>`, `refresh` | run them; `restart` after editing one sends players the new version at once; `refresh` looks for new folders |
 | anything else | a resource's command, as the console: `say hello` (the chat's) |
 
-## 8. Your own resources
+## 7. Your own resources
 
 A resource is a folder in `resources/`: a small `resource.toml` and Luau
 scripts. Server scripts run on the server; client scripts are sent to every
@@ -158,7 +205,7 @@ delete its folder, so it doesn't start again with the server.
 sandbox (no files, no network, time and memory limits), so a server's
 resources can't harm its players' PCs.
 
-## 9. Versions
+## 8. Versions
 
 A server and the games joining it must run the same sixm protocol. A game of
 another version is refused with the reason: "your sixm is older ... update
@@ -208,9 +255,9 @@ HTTP only, so they won't do; forward the port, or use a UDP tunnel
 
 ## Troubleshooting
 
-- **No one can join over the internet:** check the forwarded port is UDP
-  (not TCP), and the firewall lets `sixm-server.exe` through. A tunnel's
-  address must be in `public`.
+- **People outside can't join:** part 3.
+- **"UDP port 30120 is in use":** another server runs on this PC; this one
+  takes the next free port by itself.
 - **`not listed:`** the reason follows. The list only takes servers whose
   heartbeats it can trust (signed by the key).
 - **A resource didn't start:** the console says why (a script error, with its

@@ -171,6 +171,11 @@ pub(crate) fn binding_audit() -> (usize, usize) {
 }
 
 /// Whether `g` is a shared object's vehicle here.
+/// The game's vehicle bound to each shared object here.
+pub fn bound_vehicles() -> Vec<Guid> {
+    objects().by_id.values().filter_map(|l| l.slot.guid()).collect()
+}
+
 pub fn is_object(g: Guid) -> bool {
     objects().by_id.values().any(|l| l.slot.guid() == Some(g))
 }
@@ -253,17 +258,31 @@ pub fn spawn_car(m: &Mod, client: &Client, model: u64, ahead: f32) -> Result<Str
 }
 
 /// Every tick while connected: makes, moves and sends the objects.
+/// One car's share of a tick, kept when the tick runs slow (`Lap`).
+struct Lap<'a> { at: Instant, id: u32, laps: &'a std::cell::RefCell<Vec<(Duration, u32)>> }
+impl Drop for Lap<'_> {
+    fn drop(&mut self) { self.laps.borrow_mut().push((self.at.elapsed(), self.id)); }
+}
+
+/// A tick this slow says where its time went (2026-12-12: 550 ms a tick
+/// for 25 s, 1 fps, and nothing said which part).
+const SLOW_TICK: Duration = Duration::from_millis(60);
+
 pub fn tick(m: &Mod, client: &Client, view: &View) {
     let Some(me) = view.id else { return };
     if !world::screen_faded_in(m) {
         return;
     }
+    let began = Instant::now();
+    let laps = std::cell::RefCell::new(Vec::new());
+    let mut phases = [Duration::ZERO; 3];
     // Gone from the server: gone here.
     let gone: Vec<Local> = {
         let mut o = objects();
         let ids: Vec<u32> = o.by_id.keys().copied().filter(|id| !view.objects.contains_key(id)).collect();
         ids.iter().filter_map(|id| o.by_id.remove(id)).collect()
     };
+    let gone_n = gone.len();
     for l in gone {
         if let Some(g) = l.slot.guid()
             && !l.street_native && !(l.parked_native && l.parked && l.owner == me)
@@ -271,8 +290,10 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             crate::puppets::retire_car(m, g);
         }
     }
+    phases[0] = began.elapsed();
     let player = game::player_ped(m);
     let here = player.and_then(|p| game::coords(m, p));
+    let motion = crate::arrival::observer(here, Instant::now());
     let start = *objects().start.get_or_insert_with(Instant::now);
     let mut queue = Vec::new();
     let mut outer_parked = 0;
@@ -281,21 +302,30 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         for (id, net) in ordered_vehicles(&view.objects) {
             let parked = net.tag & larp_net::PARKED_TAG != 0 && net.street.is_none();
             let priority = if manual(net) { 0 } else if !parked { 1 } else { 2 };
-            let distance = here.map(|at| {
-                let [x, y, z] = view.object_states.get(id).map_or(net.pos, |(s, _)| s.pos);
-                at.distance(Vector3::new(x, y, z))
-            });
+            let pos = view.object_states.get(id).map_or(net.pos, |(s, _)| s.pos);
+            let distance = here.map(|at| at.distance(Vector3::new(pos[0], pos[1], pos[2])));
             let continuing = locals.by_id.get(id).is_some_and(|l| !matches!(l.slot, Slot::None));
             // Honor existing handle proofs and ownership first. A distant new
             // parked replica must not compete with requested and occupied cars.
             if parked && net.owner != me && !continuing && !parked_spawn_near(distance) { continue; }
+            // Moored boats stay each game's own (parked.rs): an older
+            // client's share of one is not copied here.
+            if parked && net.owner != me && !continuing && crate::flight::floats(m, net.model) { continue; }
             let outer = parked && net.owner != me && distance.is_some_and(|d| d > PARKED_INNER);
             if outer && continuing { outer_parked += 1; }
-            queue.push((priority, distance.unwrap_or(f32::INFINITY), id, net, outer && !continuing));
+            let waiting = priority == 2 && net.owner != me && !continuing;
+            let rank = if waiting {
+                here.zip(distance).map(|(at, d)| crate::arrival::score(at, motion, pos, [0.; 3], d))
+            } else { distance };
+            queue.push((priority, waiting, rank.unwrap_or(f32::INFINITY), id, net, outer && !continuing));
         }
     }
-    queue.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then(a.2.cmp(b.2)));
-    for (_, _, id, net, outer_new) in queue {
+    queue.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+        .then_with(|| a.2.total_cmp(&b.2)).then(a.3.cmp(b.3)));
+    phases[1] = began.elapsed();
+    let queued = queue.len();
+    for (_, _, _, id, net, outer_new) in queue {
+        let _lap = Lap { at: Instant::now(), id: *id, laps: &laps };
         if outer_new {
             if outer_parked >= PARKED_OUTER_SLOTS { continue; }
             outer_parked += 1;
@@ -368,7 +398,15 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         // pre-existing vehicle is not proof of network identity: never bind,
         // delete, or relocate it here. Bound and outstanding requests must
         // continue normally, even with a car at the request position.
-        if matches!(l.slot, Slot::None) {
+        let key = if manual(net) { puppets::VehicleKey::Manual(*id) } else { puppets::VehicleKey::Shared(*id) };
+        let owner_driving = view.states.get(&net.owner).is_some_and(|(s, seen)| {
+            seen.elapsed() <= Duration::from_secs(2) && s.seat_parent == *id
+                && s.seat == -1 && s.flags & larp_net::flags::DRIVER != 0
+        });
+        let background = !manual(net) && net.street.is_none() && !owner_driving;
+        // Its spot is searched only when it may be asked for now
+        // (puppets::vehicle_turn_open): drive_slot turns it away otherwise.
+        if matches!(l.slot, Slot::None) && puppets::vehicle_turn_open(key, background) {
             let now = Instant::now();
             let waiting = l.blocked_until.is_some_and(|until| now < until);
             if waiting || world::closest_vehicle(m, at, 2.5, 0).is_some_and(|g| {
@@ -385,12 +423,6 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             }
             l.blocked_until = None;
         }
-        let key = if manual(net) { puppets::VehicleKey::Manual(*id) } else { puppets::VehicleKey::Shared(*id) };
-        let owner_driving = view.states.get(&net.owner).is_some_and(|(s, seen)| {
-            seen.elapsed() <= Duration::from_secs(2) && s.seat_parent == *id
-                && s.seat == -1 && s.flags & larp_net::flags::DRIVER != 0
-        });
-        let background = !manual(net) && net.street.is_none() && !owner_driving;
         puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None, background);
         let Some(veh) = l.slot.guid() else {
             let held = matches!(l.slot, Slot::HeldVehicle { .. });
@@ -443,6 +475,9 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 };
                 if let Some(r) = world::rotation(m, veh) {
                     (s.pitch, s.roll) = (r.x, r.y);
+                    if crate::flight::flies(m, s.vehicle) {
+                        s.heading = r.z.rem_euclid(360.0);
+                    }
                 }
                 s.aim = crate::damage::of(m, veh);
                 if player.is_some_and(|p| world::vehicle_of(m, p) == Some(veh) && world::seat_of(m, p, veh) == Some(-1)) {
@@ -495,6 +530,30 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             }
         }
         objects().by_id.insert(*id, l);
+    }
+    phases[2] = began.elapsed();
+    if phases[2] >= SLOW_TICK {
+        static SAID: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+            *said = Some(Instant::now());
+            let mut laps = laps.into_inner();
+            laps.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let o = objects();
+            let worst: Vec<String> = laps.iter().take(3).map(|(t, id)| {
+                let doing = o.by_id.get(id).map_or("gone", |l| l.doing);
+                let whose = view.objects.get(id).map_or(0, |n| n.owner);
+                format!("{id}:#{whose}:{}ms:{}", t.as_millis(), doing.replace(' ', "_"))
+            }).collect();
+            drop(o);
+            let ms = |d: Duration| d.as_millis();
+            let line = format!(
+                "ev=objects_slow ms={} gone={gone_n}/{}ms queue={queued}/{}ms cars={}ms worst={}",
+                ms(phases[2]), ms(phases[0]), ms(phases[1] - phases[0]), ms(phases[2] - phases[1]), worst.join(",")
+            );
+            m.log(&line);
+            crate::stats::event(line);
+        }
     }
 }
 

@@ -11,7 +11,7 @@
 //! seconds and, with `--walk`, sends a state 20 times a second walking a
 //! circle around `--at x,y,z`. With `--path <csv>` it plays a recorded path
 //! instead, over and over: what `mod sixm record <name>` writes in the
-//! game (lines `ms,x,y,z,heading,speed,flags,vehicle[,pitch,roll,seat]`, ms
+//! game (lines `ms,x,y,z,heading,speed,flags,vehicle[,pitch,roll,seat[,vx,vy,vz]]`, ms
 //! since the start). `--seat N` plays a vehicle path from passenger seat N
 //! (a second bot on the same path as a driver gives a car with a
 //! passenger); `--jump-every S` jumps every S seconds and `--crouch-every S`
@@ -21,7 +21,7 @@
 //! `--minute-ms` real ms a game minute; 0 stops it), `--weather <name|hex>`
 //! (a weather type, hashed as the game hashes names) and `--no-ambient` (no
 //! game people or traffic). Lines typed into a running server change it:
-//! `time HH:MM`, `weather <name|hex|none>`, `ambient on|off`, `players`,
+//! `time HH:MM`, `weather [cycle|<name|hex>|none]`, `ambient on|off`, `players`,
 //! `objects`, `remove <object id>`, `world`.
 //!
 //! Resources make the server's game (chat and the rest): folders in
@@ -38,6 +38,9 @@
 //! ([`config`]). `admins.txt` beside it holds the admins' keys; the console's
 //! `admin add <player>` / `admin remove <player>` / `admin` change and list
 //! them while the server runs.
+//!
+//! Who can join: `--who home|friends|everyone` ([`reach`]), asked at the first
+//! start; `who` and `invite` in the console.
 //!
 //! The server list: `--list <site>` puts the server on a sixm list (the
 //! website in `apps/sixm-list`) with `--name`, `--description` and `--tags
@@ -59,7 +62,10 @@ use std::time::{Duration, Instant};
 
 mod config;
 mod links;
+mod reach;
 mod resources;
+mod store;
+mod weather;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use larp_net::server::{ServerOptions, start};
@@ -71,6 +77,15 @@ struct Args {
     /// The settings file (each setting as the flag of the same name; a flag given wins).
     #[arg(long, default_value = "server.toml")]
     config: String,
+    /// Who can join: `home`, `friends` (`invite` shows the code to send them) or `everyone` (on the server list too).
+    #[arg(long, value_enum)]
+    who: Option<reach::Who>,
+    /// Don't ask the router to open the port.
+    #[arg(long)]
+    no_open_port: bool,
+    /// Introduce games to servers behind routers that let no one in (only the server games look for does any good here: `larp_net::meet`).
+    #[arg(long)]
+    introduce: bool,
     /// Where to listen.
     #[arg(long, default_value = "0.0.0.0:30120")]
     bind: String,
@@ -82,7 +97,7 @@ struct Args {
     /// Real milliseconds a game minute (0: the clock stands still).
     #[arg(long, default_value_t = 2000)]
     minute_ms: u32,
-    /// The weather: a weather type's name (hashed as the game does) or hash (hex); none leaves each game's own.
+    /// The weather: `cycle` (the default: one changing weather for everyone, see `weather.rs`), a weather type's name (hashed as the game does) or hash (hex), or `none` (each game's own).
     #[arg(long)]
     weather: Option<String>,
     /// No game people or traffic.
@@ -122,6 +137,22 @@ struct Args {
     admin: Vec<String>,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+impl Args {
+    /// `who` and `list` say the same thing: each follows from the other.
+    fn settle(&mut self) {
+        use reach::Who;
+        if self.list.is_some() && self.who.is_none() {
+            self.who = Some(Who::Everyone);
+        }
+        match self.who {
+            Some(Who::Everyone) => {
+                self.list.get_or_insert_with(|| larp_net::list::DEFAULT_LIST.to_owned());
+            }
+            _ => self.list = None,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -165,6 +196,11 @@ enum Command {
         /// In a vehicle, sit in this seat (0 and up: a passenger) instead of driving.
         #[arg(long, allow_hyphen_values = true)]
         seat: Option<i8>,
+        /// A path is played only while another player rides in the bot's car
+        /// (a passenger near it): it waits at the start, and pauses when they
+        /// get out. For passenger tests.
+        #[arg(long)]
+        wait_rider: bool,
         /// Jump every this many seconds (0: never).
         #[arg(long, default_value_t = 0.0)]
         jump_every: f32,
@@ -235,14 +271,23 @@ fn main() {
     };
     let config_path = std::path::PathBuf::from(&args.config);
     if args.command.is_none() {
+        // The first start, opened by hand: ask, and write the settings.
+        if std::env::args_os().len() == 1 && !config_path.exists() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            println!("Welcome: this sets up your sixm server.");
+            let Some((who, name)) = reach::ask(&mut std::io::stdin().lock(), &mut std::io::stdout(), "my sixm server") else { return };
+            if let Err(e) = config::init(std::path::Path::new(".")).and_then(|_| config::save(&config_path, who, Some(&name))) {
+                return stop(e);
+            }
+        }
         match config::read(&config_path, given.value_source("config") == Some(clap::parser::ValueSource::CommandLine)) {
             Ok(Some(c)) => {
                 println!("{} settings from {}", stamp(), config_path.display());
                 config::apply(&mut args, &given, c);
             }
             Ok(None) => println!("{} no {} here: the defaults and flags (`sixm-server init` writes one)", stamp(), config_path.display()),
-            Err(e) => return eprintln!("{e}"),
+            Err(e) => return stop(e),
         }
+        args.settle();
     }
     match args.command {
         Some(Command::Init) => match config::init(std::path::Path::new(".")) {
@@ -257,21 +302,25 @@ fn main() {
         None => {
             let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient, ..World::default() };
             if let Err(e) = set_time(&mut world, &args.time) {
-                return eprintln!("--time: {e}");
+                return stop(format!("--time: {e}"));
             }
-            if let Some(w) = &args.weather {
-                match weather_hash(w) {
+            // One weather for everyone: the cycle unless one is named
+            // (`none`: each game's own).
+            match args.weather.as_deref().map(str::trim) {
+                None | Some("cycle") => world.weather = joaat(weather::start()),
+                Some(w) => match weather_hash(w) {
                     Ok(h) => world.weather = h,
-                    Err(e) => return eprintln!("--weather: {e}"),
-                }
-            }
-            let listed = match &args.list {
-                None => None,
-                Some(site) => match listing_of(&args) {
-                    Ok(l) => Some((site.clone(), l)),
-                    Err(e) => return eprintln!("{e}"),
+                    Err(e) => return stop(format!("--weather: {e}")),
                 },
+            }
+            let initial_weather = world.weather;
+            weather::change(&mut world, initial_weather, true);
+            let to = match listing_of(&args) {
+                Ok(l) => l,
+                Err(e) => return stop(e),
             };
+            let site = args.list.clone().unwrap_or_else(|| larp_net::list::DEFAULT_LIST.to_owned());
+            let who = (args.who, args.public.clone(), !args.no_open_port, args.introduce, config_path.clone());
             let cert = std::path::PathBuf::from(format!("{}.cert", args.key.trim_end_matches(".key")));
             let admins_path = config_path.parent().unwrap_or(std::path::Path::new("")).join("admins.txt");
             let mut admins = config::read_admins(&admins_path);
@@ -282,7 +331,7 @@ fn main() {
             }
             let admins = Admins { keys: std::sync::Arc::new(std::sync::RwLock::new(admins)), file: admins_path };
             let character_names = args.first_join.then(|| std::path::Path::new(&args.key).with_extension("character-names.json"));
-            serve(args.bind, args.max_players, world, listed, cert, (dir, admins), args.own_peds, character_names)
+            serve(args.bind, args.max_players, world, (site, to), who, cert, (dir, admins), args.own_peds, character_names)
         }
         Some(Command::Links { what }) => match links::links(&what) {
             Ok(said) => println!("{said}"),
@@ -290,14 +339,24 @@ fn main() {
         },
         Some(Command::Open { link }) => links::open(&link),
         Some(Command::Bot {
-            server, name, key, ping, walk, stand, path, model, at, seconds, seat, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, people, people_churn, cars,
+            server, name, key, ping, walk, stand, path, model, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, people, people_churn, cars,
         }) => {
             let model = model.and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
-            let moves = Moves { seat, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon };
+            let moves = Moves { seat, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, wait_rider };
             let fight = Fight { hit, hit_every, shoot_npcs, damage, die_every, own_car };
             let talk = Talk { line: chat, every: chat_every };
             bot(&server, &name, key, ping, walk, stand, path.as_deref(), model, &at, seconds, moves, fight, talk, (people, people_churn, cars))
         }
+    }
+}
+
+/// Says why the server can't run. Opened by a double-click, its window would
+/// close with the reason in it: Enter is waited for.
+fn stop(why: String) {
+    eprintln!("{why}");
+    if std::env::args_os().len() == 1 && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprintln!("\nPress Enter to close.");
+        let _ = std::io::stdin().read_line(&mut String::new());
     }
 }
 
@@ -406,13 +465,28 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
     Some(match cmd {
         "" => String::new(),
         "world" => show(&server.world()),
+        "introducing" => match server.introducing() {
+            Some(n) => format!("{n} servers are signed in to be led to"),
+            None => "this server doesn't introduce (--introduce)".into(),
+        },
         "time" => {
             let mut bad = None;
             let w = server.set_world(|w| bad = set_time(w, rest).err());
             bad.unwrap_or_else(|| show(&w))
         }
-        "weather" => match weather_hash(rest) {
-            Ok(h) => show(&server.set_world(|w| w.weather = h)),
+        "weather" if rest.is_empty() => weather::report(),
+        "weather" if rest == "cycle" => {
+            let h = joaat(weather::start());
+            let w = server.set_world(|w| { weather::request(w, h, false); });
+            format!("{}; {}", show(&w), weather::report())
+        }
+        "weather" => match weather_hash(rest.strip_prefix("instant ").unwrap_or(rest)) {
+            Ok(h) => {
+                weather::stop();
+                let mut queued = false;
+                let w = server.set_world(|w| queued = weather::request(w, h, rest.starts_with("instant ")));
+                if queued { format!("{}; {h:08x} queued after current blend", show(&w)) } else { show(&w) }
+            }
             Err(e) => e,
         },
         "ambient" => match rest {
@@ -437,7 +511,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "world | time HH:MM | weather <name|hex|none> | ambient on|off | players | objects | remove <id> | \
+        "help" => "who [home|friends|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
@@ -513,7 +587,8 @@ fn serve(
     bind: String,
     max_players: usize,
     world: World,
-    listed: Option<(String, ToList)>,
+    (site, mut to): (String, ToList),
+    (who, public, open_port, introduce, config_path): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf),
     cert: std::path::PathBuf,
     (resource_dir, admins): (std::path::PathBuf, Admins),
     own_peds: bool,
@@ -523,33 +598,66 @@ fn serve(
     rt.block_on(async move {
         let bind = match larp_net::client::resolve(&bind) {
             Ok(b) => b,
-            Err(e) => return eprintln!("--bind: {e}"),
+            Err(e) => return stop(format!("--bind: {e}")),
         };
-        let server = match start(ServerOptions { bind, max_players, world, cert: Some(cert), character_names, ..ServerOptions::default() }, |line| println!("{} {line}", stamp())).await {
-            Ok(s) => s,
-            Err(e) => return eprintln!("could not start: {e}"),
+        // Another server on this PC may have the port: the next free one then
+        // (not with a tunnel, which leads to the port it was given).
+        let mut at = bind;
+        let introducer = introduce.then(larp_net::meet::Introducer::default);
+        // A test rig on one PC ([`larp_net::meet::Ways::usual`]): act as if
+        // behind a router, unless we are the one everybody can reach.
+        let test = !introduce && std::env::var_os("SIXM_INTRODUCER").is_some();
+        let server = loop {
+            let options = ServerOptions { bind: at, max_players, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, ..ServerOptions::default() };
+            match start(options, |line| println!("{} {line}", stamp())).await {
+                Ok(s) => break s,
+                Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),
+                Err(e) => return stop(format!("could not start: {e} (is UDP port {} in use?)", bind.port())),
+            }
         };
+        if server.addr.port() != bind.port() && bind.port() != 0 {
+            println!("{} UDP port {} is in use on this PC: using {} instead", stamp(), bind.port(), server.addr.port());
+        }
         server.set_own_peds(own_peds);
         println!("{} sixm-server on {} (UDP/QUIC); certificate sha256 {}", stamp(), server.addr, server.fingerprint);
         println!("{} world: {}", stamp(), show(&server.world()));
         let resources = resources::Resources::start(&server, resource_dir, admins.keys.clone(), |line| println!("{} {line}", stamp()));
+        let port = server.addr.port();
+        if to.listing.port == 0 {
+            to.listing.port = port;
+        }
+        to.listing.fingerprint = server.fingerprint.clone();
+        let with_public = public.is_some();
+        let mut reach = reach::Reach::new(who, public, open_port, port, &server.fingerprint);
+        if who.is_some() {
+            println!("{} {}", stamp(), reach.about());
+        }
+        if introduce {
+            println!("{} introducing games to servers they can't reach by themselves", stamp());
+        }
+        let (opened, mut openings) = tokio::sync::mpsc::unbounded_channel::<reach::Opened>();
+        // Each entry: what it says, the list's last answer, whose players.
+        let mut entries: Vec<_> = split(to).into_iter().map(|(to, mode)| (std::sync::Arc::new(to), None::<String>, mode)).collect();
+        let entry = |to: &ToList, mode: Option<bool>| {
+            let mut listing = to.listing.clone();
+            listing.players = server
+                .players()
+                .into_iter()
+                .filter(|p| mode.is_none_or(|story| (server.zone(p.id) == Some(STORY_ZONE)) == story))
+                .map(|p| p.name)
+                .collect();
+            listing
+        };
+        // Games on this PC and in this home find it by asking around.
+        let near = larp_net::nearby::About::default();
+        if !larp_net::nearby::answer(server.addr.ip(), near.clone()).await {
+            println!("{} games in your home won't see it by themselves (too many servers on this PC)", stamp());
+        }
+        let mut near_beat = tokio::time::interval(Duration::from_secs(3));
         // On the list: a heartbeat now and every 30 s (a request of its own,
         // off the server's threads).
-        let listed: Vec<_> = listed.map_or_else(Vec::new, |(site, mut to)| {
-            if to.listing.port == 0 {
-                to.listing.port = server.addr.port();
-            }
-            to.listing.fingerprint = server.fingerprint.clone();
-            split(to)
-                .into_iter()
-                .map(|(to, mode)| {
-                    println!("{} listing as \"{}\" on {site} (key {})", stamp(), to.listing.name, &to.identity.public_hex()[..8]);
-                    (site.clone(), std::sync::Arc::new(to), None::<String>, mode)
-                })
-                .collect()
-        });
-        let mut listed = listed;
         let mut beats = tokio::time::interval(larp_net::list::HEARTBEAT_EVERY);
+        let mut weather_beat = tokio::time::interval(Duration::from_secs(15));
         let mut console = true;
         // Typed lines, read on a thread of their own (stdin blocks).
         let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -568,15 +676,41 @@ fn serve(
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => break,
                 _ = &mut stop => break,
-                _ = beats.tick(), if !listed.is_empty() => {
-                    for (site, to, last, mode) in &mut listed {
-                        let mut listing = to.listing.clone();
-                        listing.players = server
-                            .players()
-                            .into_iter()
-                            .filter(|p| mode.is_none_or(|story| (server.zone(p.id) == Some(STORY_ZONE)) == story))
-                            .map(|p| p.name)
-                            .collect();
+                _ = closed() => break,
+                _ = near_beat.tick() => {
+                    let all: Vec<_> = entries.iter().map(|(to, _, mode)| (entry(to, *mode), to.identity.public_hex())).collect();
+                    near.set(&all, port);
+                    reach.known().iter().for_each(|a| near.known_as(a));
+                    if let Some(said) = reach.look(&server.host()) {
+                        println!("{} {said}", stamp());
+                    }
+                    if let Some(port) = reach.ask_now() {
+                        let opened = opened.clone();
+                        tokio::spawn(async move { let _ = opened.send(reach::open(port).await); });
+                    }
+                }
+                Some(r) = openings.recv() => {
+                    if let Some(said) = reach.answered(r) {
+                        println!("{} {said}", stamp());
+                    }
+                    near_beat.reset_immediately();
+                    beats.reset_immediately();
+                }
+                _ = weather_beat.tick() => {
+                    if let Some(to) = weather::pending(&server.world()) {
+                        server.set_world(|w| weather::change(w, to, false));
+                    }
+                    if let Some(name) = weather::due() {
+                        let w = server.set_world(|w| { weather::request(w, joaat(name), false); });
+                        println!("{} weather now {name}: {}", stamp(), show(&w));
+                    }
+                }
+                _ = beats.tick(), if reach.on_list() && !reach.waiting() => {
+                    for (to, last, mode) in &mut entries {
+                        let mut listing = entry(to, *mode);
+                        if !with_public && let Some(port) = reach.outside_port() {
+                            listing.port = port;
+                        }
                         let (s, t) = (site.clone(), to.clone());
                         let said = tokio::task::spawn_blocking(move || larp_net::list::heartbeat(&s, &t.identity, &listing))
                             .await
@@ -584,7 +718,13 @@ fn serve(
                             .and_then(|r| r.map_err(|e| e.to_string()));
                         // Said when it changes: listed, or why not.
                         let now = match said {
-                            Ok(body) => format!("listed: {}", body.trim()),
+                            Ok(body) => {
+                                // Where it is listed is kept, not shown.
+                                if let Some(at) = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["join"].as_str().map(str::to_owned)) {
+                                    reach.listed(&at);
+                                }
+                                format!("listed: \"{}\" is on {site}", to.listing.name)
+                            }
                             Err(e) => format!("not listed: {e}"),
                         };
                         if last.as_deref() != Some(now.as_str()) {
@@ -594,6 +734,30 @@ fn serve(
                     }
                 }
                 line = lines.recv(), if console => match line {
+                    Some(line) if matches!(line.split_whitespace().next(), Some("who" | "invite")) => {
+                        let mut words = line.split_whitespace();
+                        let said = match (words.next(), words.next()) {
+                            (Some("invite"), w) => reach.invite(w == Some("address")),
+                            (_, None) => format!("{}\nwho home | who friends | who everyone: changes it", reach.about()),
+                            (_, Some(w)) => match reach::Who::parse(w) {
+                                None => "who home | who friends | who everyone".into(),
+                                Some(w) => {
+                                    if reach.on_list() && w != reach::Who::Everyone {
+                                        leave_list(&site, &entries).await;
+                                    }
+                                    entries.iter_mut().for_each(|(_, last, _)| *last = None);
+                                    let said = reach.set(w);
+                                    near_beat.reset_immediately();
+                                    beats.reset_immediately();
+                                    match config::save(&config_path, w, None) {
+                                        Ok(()) => said,
+                                        Err(e) => format!("{said}\n(until it stops; not saved: {e})"),
+                                    }
+                                }
+                            },
+                        };
+                        println!("{} {said}", stamp());
+                    }
                     Some(line) => {
                         let said = admin(&server, &admins, &line).unwrap_or_else(|| resources.console(&line));
                         if !said.is_empty() {
@@ -606,13 +770,40 @@ fn serve(
             }
         }
         println!("{} stopping; {} players were in", stamp(), server.players().len());
-        for (site, to, ..) in listed {
-            let gone = tokio::task::spawn_blocking(move || larp_net::list::goodbye(&site, &to.identity)).await;
-            if let Ok(Err(e)) = gone {
-                println!("{} the list was not told: {e}", stamp());
-            }
+        // A closed window leaves a few seconds: both at once.
+        let on_list = reach.on_list();
+        let router = tokio::task::spawn_blocking(move || reach.close());
+        if on_list {
+            leave_list(&site, &entries).await;
+        }
+        let _ = router.await;
+        if !store::flush(std::time::Duration::from_secs(2)) {
+            println!("{} what resources stored last could not be written", stamp());
         }
     });
+}
+
+/// Each entry, what the list last said of it, and whose players it counts.
+type Entry = (std::sync::Arc<ToList>, Option<String>, Option<bool>);
+
+async fn leave_list(site: &str, entries: &[Entry]) {
+    for (to, ..) in entries {
+        let (site, to) = (site.to_owned(), to.clone());
+        let gone = tokio::task::spawn_blocking(move || larp_net::list::goodbye(&site, &to.identity)).await;
+        if let Ok(Err(e)) = gone {
+            println!("{} the list was not told: {e}", stamp());
+        }
+    }
+}
+
+/// The console window is being closed.
+async fn closed() {
+    #[cfg(windows)]
+    if let Ok(mut c) = tokio::signal::windows::ctrl_close() {
+        c.recv().await;
+        return;
+    }
+    std::future::pending::<()>().await;
 }
 
 /// A bot's fighting: whom it hits, how often it dies, whether it has a car.
@@ -641,6 +832,7 @@ struct Moves {
     aim_every: f32,
     weapon: u64,
     doors_every: f32,
+    wait_rider: bool,
 }
 
 impl Moves {
@@ -692,10 +884,53 @@ struct PathPoint {
     state: PlayerState,
 }
 
+/// Paths recorded without the game's velocity (columns 11-13) get one: a
+/// recorded line's time is when sixm's tick ran, not the game frame its
+/// place is from, so the difference of two lines 18 ms apart said 74 m/s
+/// for a car at 21. Places are evened over about 100 ms either side, and
+/// the velocity is the direction travelled over about 150 ms either side at
+/// the speed the game read.
+fn smooth_path(points: &mut [PathPoint], recorded_velocity: bool) {
+    let at = |i: usize| points[i].state.pos;
+    let window = |i: usize, ms: u64| {
+        let t = points[i].ms;
+        let lo = points.partition_point(|p| p.ms + ms < t);
+        let hi = points.partition_point(|p| p.ms <= t + ms).max(lo + 1);
+        (lo, hi)
+    };
+    let even: Vec<[f32; 3]> = (0..points.len()).map(|i| {
+        // A car only: on foot the place is fine as it is, and a stop
+        // or a door is no place to average.
+        if points[i].state.flags & larp_net::flags::IN_VEHICLE == 0 { return at(i); }
+        let (lo, hi) = window(i, 100);
+        let n = (hi - lo) as f32;
+        let mut sum = [0.0f32; 3];
+        for p in &points[lo..hi] { for (s, v) in sum.iter_mut().zip(p.state.pos) { *s += v; } }
+        [sum[0] / n, sum[1] / n, sum[2] / n]
+    }).collect();
+    let velocity: Vec<[f32; 3]> = (0..points.len()).map(|i| {
+        if recorded_velocity { return points[i].state.velocity; }
+        let (lo, hi) = window(i, 150);
+        let (a, b) = (lo, hi - 1);
+        let dt = points[b].ms.saturating_sub(points[a].ms) as f32 / 1000.0;
+        if dt <= 0.0 { return [0.0; 3]; }
+        let d = [even[b][0] - even[a][0], even[b][1] - even[a][1], even[b][2] - even[a][2]];
+        let flat = d[0].hypot(d[1]) / dt;
+        // The game's own speed for how fast, the places for which way.
+        let scale = if flat > 0.5 { points[i].state.speed / flat } else { 1.0 };
+        [d[0] / dt * scale, d[1] / dt * scale, d[2] / dt]
+    }).collect();
+    for (p, (pos, v)) in points.iter_mut().zip(even.into_iter().zip(velocity)) {
+        p.state.pos = pos;
+        p.state.velocity = v;
+    }
+}
+
 /// Reads `ms,x,y,z,heading,speed,flags[,vehicle hex]` lines; `#` comments.
 fn read_path(file: &str) -> Result<Vec<PathPoint>, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     let mut points = Vec::new();
+    let mut recorded_velocity = true;
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -717,13 +952,16 @@ fn read_path(file: &str) -> Result<Vec<PathPoint>, String> {
             roll: opt(9).unwrap_or(0.0),
             // Paths recorded before seats were: in a vehicle, the driver.
             seat: opt(10).map_or(if in_vehicle { -1 } else { larp_net::NO_SEAT }, |v| v as i8),
+            velocity: [opt(11).unwrap_or(0.0), opt(12).unwrap_or(0.0), opt(13).unwrap_or(0.0)],
             ..PlayerState::default()
         };
+        recorded_velocity &= f.len() >= 14;
         points.push(PathPoint { ms: num(0)? as u64, state });
     }
     if points.is_empty() {
         return Err(format!("{file}: no points"));
     }
+    smooth_path(&mut points, recorded_velocity);
     Ok(points)
 }
 
@@ -740,12 +978,9 @@ fn path_state(points: &[PathPoint], at_ms: u64) -> PlayerState {
     let turn = ((b.state.heading - a.state.heading + 540.0) % 360.0) - 180.0;
     s.heading = (a.state.heading + turn * k + 360.0) % 360.0;
     s.speed = lerp(a.state.speed, b.state.speed);
-    // The motion between the two points: a vehicle's velocity, which its
-    // receivers drive the vehicle by.
-    if b.ms > a.ms {
-        let dt = (b.ms - a.ms) as f32 / 1000.0;
-        s.velocity = [(b.state.pos[0] - a.state.pos[0]) / dt, (b.state.pos[1] - a.state.pos[1]) / dt, (b.state.pos[2] - a.state.pos[2]) / dt];
-    }
+    // A vehicle's velocity, which its receivers drive the vehicle by: the
+    // game's (or smooth_path's) between the two points, as a game sends it.
+    s.velocity = [lerp(a.state.velocity[0], b.state.velocity[0]), lerp(a.state.velocity[1], b.state.velocity[1]), lerp(a.state.velocity[2], b.state.velocity[2])];
     s
 }
 
@@ -768,6 +1003,24 @@ fn bot(
 ) {
     // Ped models seen shared by real games.
     const PEOPLE: [u64; 1] = [0x1eb9_238f_686a_8ffc];
+    let people_model = match std::env::var("BOT_PEOPLE_MODEL") {
+        Ok(value) => {
+            let hex = value.trim().trim_start_matches("0x").trim_start_matches("0X");
+            match u64::from_str_radix(hex, 16) {
+                Ok(model) => model,
+                Err(e) => return eprintln!("BOT_PEOPLE_MODEL: {e}"),
+            }
+        }
+        Err(_) => if model != 0 { model } else { PEOPLE[0] },
+    };
+    let mirror = std::env::var_os("BOT_MIRROR").is_some();
+    let mut mirror_from = None;
+    let mut mirror_look: Option<Vec<u32>> = None;
+    let mut people_poses_sent = std::collections::HashMap::new();
+    let mut pose_seen = std::collections::HashMap::new();
+    let mut pose_objects = std::collections::HashSet::new();
+    let mut pose_updates = 0u64;
+    let mut pose_logged = Instant::now();
     let (mut asked, mut asked_at, mut churned, mut people_sent) = (0u32, Instant::now(), Instant::now(), Instant::now());
     let points = match path.map(read_path).transpose() {
         Ok(p) => p,
@@ -789,6 +1042,7 @@ fn bot(
         Err(e) => return eprintln!("{e}"),
     };
     let start = Instant::now();
+    let (mut path_ms, mut path_at, mut was_riding) = (0u64, Instant::now(), false);
     let mut last_ping = Instant::now();
     let mut last_list = Instant::now();
     let mut seq = 0u32;
@@ -801,8 +1055,29 @@ fn bot(
     let mut car: Option<(u32, PlayerState)> = None;
     let mut car_asked = false;
     let mut last_said = Instant::now();
+    let mut player_pose_seen: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut player_pose_updates = 0u32;
     loop {
         let v = client.view();
+        for (&id, &(seq, _, _)) in &v.poses {
+            if player_pose_seen.insert(id, seq) != Some(seq) {
+                player_pose_updates += 1;
+            }
+        }
+        pose_seen.retain(|id, _| v.object_poses.contains_key(id));
+        for (&id, &(_, _, at)) in &v.object_poses {
+            if pose_seen.insert(id, at) != Some(at) {
+                pose_updates += 1;
+                pose_objects.insert(id);
+            }
+        }
+        if pose_logged.elapsed() >= Duration::from_secs(10) {
+            println!("object poses heard: {pose_updates} (from {} objects); player poses heard: {player_pose_updates}", pose_objects.len());
+            player_pose_updates = 0;
+            pose_logged = Instant::now();
+            pose_updates = 0;
+            pose_objects.clear();
+        }
         if let Some(line) = &talk.line
             && v.id.is_some()
             && last_said.elapsed().as_secs_f32() >= talk.every
@@ -837,8 +1112,18 @@ fn bot(
             }
         }
         let t = start.elapsed().as_secs_f32();
-        // BOT_MIRROR=1: do what the first player heard does.
-        if std::env::var_os("BOT_MIRROR").is_some() && let Some((seq, pose, _)) = v.poses.values().next() {
+        // BOT_MIRROR=1: do what the player nearest `--at` does, in their clothes.
+        if mirror {
+            let far = |id: &u32| v.states.get(id).map_or(f32::INFINITY, |(s, _)| (s.pos[0] - centre[0]).hypot(s.pos[1] - centre[1]));
+            mirror_from = v.poses.iter().filter(|(id, (_, _, at))| v.players.contains_key(*id) && Some(**id) != v.id && at.elapsed().as_secs() < 2).map(|(id, _)| id)
+                .min_by(|a, b| far(a).total_cmp(&far(b))).copied();
+        }
+        if mirror && let Some(items) = mirror_from.and_then(|id| v.looks.get(&id)) && mirror_look.as_ref() != Some(items) {
+            client.look_with_variants(items.clone(), mirror_from.and_then(|id| v.look_variants.get(&id).cloned()));
+            mirror_look = Some(items.clone());
+        }
+        let mirror_pose = mirror_from.and_then(|id| v.poses.get(&id).map(|p| (id, p)));
+        if let Some((_, (seq, pose, _))) = mirror_pose {
             client.send_pose(*seq, pose.to_vec());
         }
         if v.id.is_some() {
@@ -903,12 +1188,13 @@ fn bot(
             }
             if people > 0 {
                 let mine: Vec<u32> = v.objects.values().filter(|o| o.kind == ObjectKind::Ped && Some(o.owner) == v.id).map(|o| o.id).collect();
+                people_poses_sent.retain(|id, _| mine.contains(id));
                 // A few at a time, as a game finds them.
                 if mine.len() < people && asked_at.elapsed() >= Duration::from_millis(150) {
                     asked_at = Instant::now();
                     asked = asked.wrapping_add(1);
                     let pos = [centre[0] + 3.0 + (asked % 12) as f32, centre[1] + (asked % 7) as f32, centre[2]];
-                    client.share(ObjectKind::Ped, if model != 0 { model } else { PEOPLE[0] }, pos, 0.0, asked);
+                    client.share(ObjectKind::Ped, people_model, pos, 0.0, asked);
                 }
                 if churn > 0.0 && churned.elapsed().as_secs_f32() >= churn && mine.len() >= people {
                     churned = Instant::now();
@@ -928,7 +1214,7 @@ fn bot(
                             speed: 1.2,
                             health: 200,
                             flags: flags::WALKING,
-                            model: if model != 0 { model } else { PEOPLE[0] },
+                            model: v.objects[&id].model,
                             ..PlayerState::default()
                         };
                         if cars {
@@ -940,6 +1226,12 @@ fn bot(
                             state.velocity = [-r * 0.2 * a.sin(), r * 0.2 * a.cos(), 0.0];
                         }
                         client.send_object_state(id, state);
+                        if let Some((from, (_, pose, at))) = mirror_pose
+                            && people_poses_sent.insert(id, (from, *at)) != Some((from, *at))
+                        {
+                            // Use the bot's count so switching players can't rewind the pose.
+                            client.send_object_pose(id, seq, pose.to_vec());
+                        }
                     }
                 }
             }
@@ -991,9 +1283,40 @@ fn bot(
             let server_rtt = v.server_rtt.map_or("-".into(), |d| format!("{:.1} ms", d.as_secs_f64() * 1000.0));
             println!("{} players: [{}]; server {server_rtt}", stamp(), others.join(", "));
         }
-        if let (Some(points), Some(_)) = (&points, v.id) {
+        if let (Some(points), Some(me)) = (&points, v.id) {
             seq += 1;
-            let state = path_state(points, start.elapsed().as_millis() as u64);
+            // The path's clock: real time, or with --wait-rider only the time
+            // someone rode with us.
+            let step = path_at.elapsed().as_millis() as u64;
+            path_at = Instant::now();
+            let here = path_state(points, path_ms);
+            let riding = !moves.wait_rider || v.history.iter().any(|(id, h)| *id != me && h.back().is_some_and(|(s, at)| {
+                at.elapsed() < Duration::from_secs(2) && s.seat >= 0 && s.vehicle != 0 && s.vehicle == here.vehicle
+                    // A passenger is placed by their own copy of our car, which
+                    // can be tens of metres off ours (and stays off while we
+                    // wait): within 100 m only tells our car from another of
+                    // the same model across the map.
+                    && (s.pos[0] - here.pos[0]).hypot(s.pos[1] - here.pos[1]) < 100.0
+            }));
+            if moves.wait_rider && riding != was_riding {
+                was_riding = riding;
+                println!("{} {}", stamp(), if riding { "a rider is in: driving" } else { "no rider: waiting" });
+            }
+            // With --wait-rider the drive ends parked at its last point: a
+            // jump back to the start would carry the rider's car off. Once
+            // they are out, it goes back to the start for the next ride.
+            let end = points.last().map_or(0, |p| p.ms).saturating_sub(1);
+            let parked = moves.wait_rider && path_ms >= end;
+            if riding && !parked {
+                path_ms += step;
+                if moves.wait_rider { path_ms = path_ms.min(end); }
+            } else if !riding && parked {
+                path_ms = 0;
+            }
+            let mut state = path_state(points, path_ms);
+            if !riding || parked {
+                (state.speed, state.velocity) = (0.0, [0.0; 3]);
+            }
             let state = moves.apply(state, start.elapsed().as_secs_f32());
             let mut state = PlayerState { seq, time: start.elapsed().as_millis() as u32, model, ..state };
             if dead_at.is_some() {
@@ -1051,4 +1374,42 @@ async fn terminated() {
 #[cfg(not(unix))]
 async fn terminated() {
     std::future::pending().await
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    /// A car at 20 m/s whose lines were written off its frames' times (18 ms
+    /// then 48 ms apart, as sixm's tick lands): the bot sends 20 m/s, not
+    /// the 30-55 m/s the bare differences say.
+    #[test]
+    fn a_recorded_drive_sends_the_speed_it_was_driven_at() {
+        let mut points: Vec<PathPoint> = (0..120u64).map(|i| {
+            let frame_ms = i * 33;
+            let written = frame_ms + if i % 2 == 0 { 0 } else { 15 };
+            let state = PlayerState {
+                pos: [20.0 * frame_ms as f32 / 1000.0, 5.0, 1.0],
+                speed: 20.0,
+                flags: larp_net::flags::IN_VEHICLE,
+                ..PlayerState::default()
+            };
+            PathPoint { ms: written, state }
+        }).collect();
+        let raw_worst = points.windows(2).map(|w| (w[1].state.pos[0] - w[0].state.pos[0]) / ((w[1].ms - w[0].ms) as f32 / 1000.0)).fold(0.0f32, f32::max);
+        assert!(raw_worst > 30.0, "the case: {raw_worst}");
+        smooth_path(&mut points, false);
+        for p in &points[10..110] {
+            let v = p.state.velocity[0].hypot(p.state.velocity[1]);
+            assert!((v - 20.0).abs() < 0.5, "{} m/s at {} ms", v, p.ms);
+        }
+        for t in (500..3000).step_by(7) {
+            let s = path_state(&points, t);
+            assert!((s.velocity[0] - 20.0).abs() < 0.5, "{:?} at {t}", s.velocity);
+        }
+        // A game's own velocity, when recorded, is sent as it was.
+        let mut kept: Vec<PathPoint> = points.iter().map(|p| PathPoint { ms: p.ms, state: PlayerState { velocity: [7.0, 0.0, 0.0], ..p.state } }).collect();
+        smooth_path(&mut kept, true);
+        assert!(kept.iter().all(|p| p.state.velocity == [7.0, 0.0, 0.0]));
+    }
 }

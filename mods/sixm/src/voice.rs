@@ -1,6 +1,6 @@
 //! Nearby push-to-talk voice on Windows. Device I/O stays off the game thread.
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, traits::{DeviceTrait, HostTrait, StreamTrait}};
-use larp_mod_api::{Mod, vk};
+use larp_mod_api::Mod;
 use larp_net::{Client, proto::{LEGACY_VOICE_LEN, MAX_OPUS_VOICE, OPUS_VOICE_MARKER, voice_extension}};
 use opus_pure::{Application, OpusEncoder, OpusDecoder};
 use std::{
@@ -97,6 +97,13 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU32 = AtomicU32::new(1);
 static AUDIO: Mutex<Option<Audio>> = Mutex::new(None);
 static MUTED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+
+pub(crate) fn new_session() {
+    *MUTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // The next game's decoder and wideband negotiation also start clean.
+    stop();
+}
+
 
 // An explicitly requested, bounded test. Only counts and device states
 // leave the client; no samples, level values, names, or device identifiers.
@@ -615,7 +622,9 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
         return 0;
     };
     let now = Instant::now();
-    let key = m.key_down(vk::key('N'));
+    static TALKING: AtomicBool = AtomicBool::new(false);
+    let key = crate::keys::talk_held(m, TALKING.load(Ordering::Relaxed));
+    TALKING.store(key, Ordering::Relaxed);
     let front = key && crate::controller::foreground();
     let want = front && !crate::console::is_open()
         && !crate::resources::holding_input() && !crate::menu::is_open() && !crate::nui::captures_game_input();
@@ -661,17 +670,22 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
     a.output.load(Ordering::Acquire)
 }
 
+/// `Hold N to talk.`, with the key the player chose.
+fn how(m: &Mod) -> String {
+    crate::keys::talk_name(m).map_or_else(|| "Choose a talk key in Settings, under Controls.".into(), |k| format!("Hold {k} to talk."))
+}
+
 pub fn command(m: &Mod, arg: Option<&str>, id: Option<&str>) -> Result<String, String> {
     match arg {
         Some("diag") => {
             *DIAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Diagnostic::new(Instant::now()));
-            Ok("Voice test runs for 30 seconds. Counts go to the server log, not audio. Close F8, then hold N and speak.".into())
+            Ok(format!("Voice test runs for 30 seconds. Counts go to the server log, not audio. Close F8 and speak. {}", how(m)))
         }
         Some("on") => {
             let p = Preferences { enabled:true, ..preferences() };
             apply(p);
             match save_preferences(&m.data_dir(), p) {
-                Ok(()) => Ok("Proximity voice on. Close F8 and hold N to talk.".into()),
+                Ok(()) => Ok(format!("Proximity voice on. Close F8 first. {}", how(m))),
                 Err(err) => Err(format!("Voice on for this session, but could not save the preference: {err}")),
             }
         }
@@ -695,9 +709,9 @@ pub fn command(m: &Mod, arg: Option<&str>, id: Option<&str>) -> Result<String, S
             let lock = AUDIO.lock().unwrap_or_else(|e| e.into_inner());
             let device = |n| match n { 1 => "ready", 2 => "unavailable", _ => "idle" };
             Ok(lock.as_ref().map_or_else(|| if ENABLED.load(Ordering::Acquire) { "Voice enabled; join a server to use it.".into() }
-                else { "Voice off. Use voice on, then hold N.".into() }, |a| format!(
-                "Voice on (nearby). Mic: {}; output: {}. Hold N to talk.",
-                device(a.input.load(Ordering::Acquire)), device(a.output.load(Ordering::Acquire)))))
+                else { "Voice off. Turn it on with: voice on".into() }, |a| format!(
+                "Voice on (nearby). Mic: {}; output: {}. {}",
+                device(a.input.load(Ordering::Acquire)), device(a.output.load(Ordering::Acquire)), how(m))))
         }
         _ => Err("voice [on|off|status|diag|mute <id>|unmute <id>]".into()),
     }
@@ -776,6 +790,13 @@ mod tests {
             let frames = (0..(rate / 5)).filter_map(|_| capture.push(0.0, rate)).count();
             assert_eq!(frames, 10, "device rate {rate}");
         }
+    }
+
+    #[test]
+    fn new_connection_does_not_mute_previous_sessions_number() {
+        *MUTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashSet::from([7]));
+        new_session();
+        assert!(MUTED.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 
     #[test]

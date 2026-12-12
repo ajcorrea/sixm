@@ -169,12 +169,17 @@ pub fn set_engine(m: &Mod, vehicle: Guid, on: bool) {
 }
 
 /// Keeps a copy of someone's car in one piece: what breaks off it is its
-/// owner's game's to say (damage is not shared), and pieces broken off here
-/// only differ from theirs. Parts torn off copies also faulted the game.
+/// owner's game's to say (only body health and broken parts are shared, in
+/// `damage`), and pieces broken off here only differ from theirs. Parts torn off copies also faulted the game.
 pub fn keep_whole(m: &Mod, vehicle: Guid) {
     m.call(n::SET_VEHICLE_CAN_BREAK, &Args::new().guid(vehicle).bool(false));
     m.call(n::SET_VEHICLE_STRONG, &Args::new().guid(vehicle).bool(true));
     m.call(n::SET_VEHICLE_WHEELS_CAN_BREAK, &Args::new().guid(vehicle).bool(false));
+    // Nor does a copy burn or blow up of itself: a helicopter copy that
+    // brushed a tree here burned on while its owner's flew on whole
+    // (2026-12-12). Its owner's wreck still reaches it (damage::follow).
+    m.call(n::SET_DISABLE_VEHICLE_ENGINE_FIRES, &Args::new().guid(vehicle).bool(true));
+    m.call(n::SET_DISABLE_VEHICLE_PETROL_TANK_DAMAGE, &Args::new().guid(vehicle).bool(true));
 }
 
 pub fn set_door(m: &Mod, vehicle: Guid, door: u8, open: bool) {
@@ -192,9 +197,43 @@ pub fn closest_vehicle(m: &Mod, at: Vector3, radius: f32, model: u64) -> Option<
 }
 
 /// A failed vehicle query is not proof the area is clear.
+///
+/// When larp refuses the search (it blocks a native for the rest of a run
+/// once it faulted in it), the game's own vehicle list answers instead: in a
+/// friend's game the search was refused every time and no car copy of any
+/// kind was ever made (2026-12-11).
 pub fn closest_vehicle_read(m: &Mod, at: Vector3, radius: f32, model: u64) -> Option<Option<Guid>> {
-    let g = m.call(n::GET_CLOSEST_VEHICLE, &Args::new().vector(at).float(radius).u64(model).int(70))?.guid();
-    return Some(g.is_some().then_some(g));
+    if let Some(r) = m.call(n::GET_CLOSEST_VEHICLE, &Args::new().vector(at).float(radius).u64(model).int(70)) {
+        let g = r.guid();
+        return Some(g.is_some().then_some(g));
+    }
+    closest_vehicle_listed(m, at, radius, model)
+}
+
+/// The nearest vehicle within `radius` of `at` (of `model` unless 0) from the
+/// game's vehicle pool, its places read at most every 250 ms. `None` when the
+/// pool cannot be read either.
+fn closest_vehicle_listed(m: &Mod, at: Vector3, radius: f32, model: u64) -> Option<Option<Guid>> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LISTED: Mutex<Option<(Instant, Vec<(Guid, Vector3)>)>> = Mutex::new(None);
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::stats::event("ev=native_refused name=GET_CLOSEST_VEHICLE fallback=pool".into());
+    }
+    let mut listed = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+    if listed.as_ref().is_none_or(|(t, _)| t.elapsed() >= Duration::from_millis(250)) {
+        let cars = crate::pool::vehicles()?;
+        let places = cars.into_iter().filter_map(|g| Some((g, larp_mod_api::game::coords(m, g)?))).collect();
+        *listed = Some((Instant::now(), places));
+    }
+    let (_, places) = listed.as_ref()?;
+    let near = places.iter()
+        .filter(|(_, c)| c.distance(at) <= radius)
+        .filter(|(g, _)| model == 0 || model_of(m, *g) == Some(model))
+        .min_by(|a, b| a.1.distance(at).total_cmp(&b.1.distance(at)))
+        .map(|(g, _)| *g);
+    Some(near)
 }
 
 pub fn set_coords(m: &Mod, entity: Guid, to: Vector3) -> Option<()> {
@@ -416,9 +455,60 @@ pub(crate) fn detach_for_retirement(m: &Mod, entity: Guid, vehicle: bool) -> Opt
 /// Newly attached occupants restart the grace in the collector.
 pub fn delete(m: &Mod, entity: Guid, vehicle: bool) -> bool {
     if detach_for_retirement(m, entity, vehicle) != Some(false) { return false; }
+    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) { return false; }
     let mut var = entity;
     let native = if vehicle { n::DELETE_VEHICLE } else { n::DELETE_PED };
     m.call(native, &Args::new().ptr(&raw mut var)).is_some() && var == Guid::NONE
+}
+
+/// Every delete sixm asks the game for, lately. The game removes an entity
+/// over several frames, and while it does the entity still exists, so a sweep
+/// can find it again. A second request for a car is refused by the game, but
+/// one for a person it is already tearing down crashes its delete drain
+/// (title+0x24A5EEE, as GotTwoApples' traffic notes found for this build). So
+/// nothing is asked twice within [`DeleteLedger::AGAIN_AFTER`].
+static DELETES: std::sync::Mutex<DeleteLedger> = std::sync::Mutex::new(DeleteLedger::new());
+
+pub(crate) struct DeleteLedger { asked: Vec<(Guid, std::time::Instant)> }
+impl DeleteLedger {
+    /// Long enough for the game to finish; a refused request is tried again after.
+    pub(crate) const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+    /// Bounded: the oldest request is forgotten first.
+    const MAX: usize = 512;
+    pub(crate) const fn new() -> Self { Self { asked: Vec::new() } }
+    /// Whether `entity` may be asked for now, noting it if so.
+    pub(crate) fn may_ask(&mut self, entity: Guid, now: std::time::Instant) -> bool {
+        self.asked.retain(|(_, at)| now.saturating_duration_since(*at) < Self::AGAIN_AFTER);
+        if self.asked.iter().any(|(g, _)| *g == entity) { return false; }
+        if self.asked.len() >= Self::MAX { self.asked.remove(0); }
+        self.asked.push((entity, now));
+        true
+    }
+}
+
+#[cfg(test)]
+mod delete_ledger_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    #[test]
+    fn an_entity_is_asked_for_once_until_the_wait_is_over() {
+        let mut l = DeleteLedger::new();
+        let t = Instant::now();
+        let a = Guid { low: 1, high: 2 };
+        let b = Guid { low: 3, high: 2 };
+        assert!(l.may_ask(a, t));
+        assert!(!l.may_ask(a, t + Duration::from_millis(500)));
+        assert!(l.may_ask(b, t + Duration::from_millis(500)));
+        assert!(!l.may_ask(a, t + Duration::from_secs(9)));
+        assert!(l.may_ask(a, t + DeleteLedger::AGAIN_AFTER));
+    }
+    #[test]
+    fn the_ledger_stays_bounded() {
+        let mut l = DeleteLedger::new();
+        let t = Instant::now();
+        for i in 0..2000u64 { assert!(l.may_ask(Guid { low: i, high: 1 }, t)); }
+        assert!(l.asked.len() <= DeleteLedger::MAX);
+    }
 }
 
 /// Return ownership to the engine when unloading cannot keep a retirement
@@ -497,9 +587,49 @@ pub fn board(m: &Mod, ped: Guid, vehicle: Guid, seat: i32) {
     m.call(n::TASK_ENTER_VEHICLE, &Args::new().guid(ped).guid(vehicle).int(-1).int(seat).float(1.0).int(1));
 }
 
+/// How fast `entity` spins (`_GET_ENTITY_ANGULAR_VELOCITY`): world axes,
+/// rad/s, z is yaw (+ turns the heading up).
+pub fn angular_velocity(m: &Mod, entity: Guid) -> Option<Vector3> {
+    m.call(n::_GET_ENTITY_ANGULAR_VELOCITY, &Args::new().guid(entity)).map(|r| r.vector())
+        .filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+}
+
+/// Sets how fast `entity` spins (`_SET_ENTITY_ANGULAR_VELOCITY`): world
+/// axes, rad/s. Like a velocity it lasts a physics step or two against the
+/// tyres, so a follower sets it every tick.
+pub fn set_angular_velocity(m: &Mod, entity: Guid, w: Vector3) -> bool {
+    m.call(n::_SET_ENTITY_ANGULAR_VELOCITY, &Args::new().guid(entity).vector(w)).is_some()
+}
+
 /// `SET_PED_INTO_VEHICLE(ped, vehicle, seat)`: at once, no animation.
-pub fn put_in(m: &Mod, ped: Guid, vehicle: Guid, seat: i32) {
+/// Never for a ped that is ragdolled or dead, or into a wrecked car: a copy
+/// that crashed threw its driver out, and seating the ped mid-fall faulted
+/// in the title and took the game down (2026-12-11). Such a ped is put back
+/// on a later try, once it is up. False when it was not tried.
+pub fn put_in(m: &Mod, ped: Guid, vehicle: Guid, seat: i32) -> bool {
+    // Gone (or queued for destruction) counts as dead: its guid is stale.
+    let dead = |e: Guid| existence(m, e) != Some(true)
+        || m.call(n::IS_ENTITY_DEAD, &Args::new().guid(e)).is_none_or(|r| r.bool());
+    if !seatable(is_ragdoll(m, ped), dead(ped), dead(vehicle)) {
+        return false;
+    }
     m.call(n::SET_PED_INTO_VEHICLE, &Args::new().guid(ped).guid(vehicle).int(seat));
+    true
+}
+
+/// A ped may be put in a seat only while up and alive, into a car that is
+/// not wrecked (an unreadable answer counts as dead).
+fn seatable(ragdoll: bool, ped_dead: bool, car_dead: bool) -> bool {
+    !ragdoll && !ped_dead && !car_dead
+}
+
+#[cfg(test)]
+#[test]
+fn a_falling_or_dead_ped_is_never_seated() {
+    assert!(seatable(false, false, false));
+    assert!(!seatable(true, false, false));
+    assert!(!seatable(false, true, false));
+    assert!(!seatable(false, false, true));
 }
 
 /// The weapon in `ped`'s hand: `GET_CURRENT_PED_WEAPON(ped, &hash, 0, true)`
@@ -775,10 +905,37 @@ pub fn set_weather(m: &Mod, hash: u32) {
     if hash == 0 {
         m.call(n::_SET_WEATHER_TYPE_FROZEN, &Args::new().bool(false));
         m.call(n::CLEAR_OVERRIDE_WEATHER, &Args::new());
+        m.call(n::CLEAR_WEATHER_TYPE_PERSIST, &Args::new());
         return;
     }
     m.call(n::SET_WEATHER_TYPE, &Args::new().hash(hash).bool(true).bool(true).bool(true).float(0.0).bool(false).bool(false));
     m.call(n::_SET_WEATHER_TYPE_FROZEN, &Args::new().bool(true));
+}
+
+/// The getter returns canonical keys, not script selectors. Its three outputs
+/// are live until the synchronous native call returns (title+0x3EAF0F0).
+pub(crate) fn weather_pair(m: &Mod) -> Option<(u32, u32, f32)> {
+    let (mut a, mut b, mut f) = (0u32, 0u32, f32::NAN);
+    m.call(n::GET_CURR_WEATHER_STATE, &Args::new().ptr(&mut a).ptr(&mut b).ptr(&mut f))?;
+    (f.is_finite() && (0.0..=1.0).contains(&f) && a != 0 && b != 0).then_some((a,b,f))
+}
+
+pub(crate) fn set_weather_pair(m: &Mod, a: u32, b: u32, f: f32) -> bool {
+    // Selectors in, not runtime row indices; freeze keeps our sampled fraction.
+    m.call(n::SET_CURR_WEATHER_STATE, &Args::new().hash(a).hash(b).float(f).bool(true)).is_some()
+}
+
+pub(crate) fn weather_index(selector: u32) -> Option<usize> {
+    [0x614a1f91, 0x36a83d84, 0x30fdaf5c, 0xbb898d2d, 0xd61bde01, 0x995c7f44, 0x54a69840, 0xb677829f, 0x320d0951]
+        .iter().position(|&key| key == selector)
+}
+
+/// Resolve an endpoint through the working instant path once per connection.
+/// Do both in the same game tick, before presenting the requested mixture.
+pub(crate) fn weather_key(m: &Mod, selector: u32) -> Option<u32> {
+    set_weather(m, selector);
+    let (a,b,_) = weather_pair(m)?;
+    (a == b).then_some(a)
 }
 
 /// No ambient people or traffic this frame.
@@ -789,6 +946,7 @@ pub fn no_ambient_this_frame(m: &Mod) {
 
 pub(crate) fn ambient_ped_density(m: &Mod, value: f32) {
     let args = Args::new().float(value);
+    m.call(n::_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, &args);
     m.call(n::_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME, &args);
     m.call(n::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, &args);
 }
@@ -806,6 +964,17 @@ pub(crate) fn ambient_moving_density(m: &Mod, value: f32) {
 
 pub(crate) fn ambient_parked_density(m: &Mod, value: f32) {
     m.call(n::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &Args::new().float(value));
+}
+
+/// The game's own ceilings on ambient population: traffic (moving and
+/// parked together) and people, 0..1. Unlike the `*_THIS_FRAME` multipliers,
+/// which the game puts back to 1 every frame (a call landing before that reset
+/// is lost, and the game spawned cars sixm then had to delete), these stay
+/// until set again. Set on change only, and always put back to 1 when sixm
+/// stops following another player's world.
+pub(crate) fn ambient_caps(m: &Mod, traffic: f32, people: f32) {
+    m.call(n::_SET_VEHICLE_DENSITY_MULTIPLIER_CAP, &Args::new().float(traffic));
+    m.call(n::_SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER, &Args::new().float(people));
 }
 
 #[path = "ped_task_gate.rs"]

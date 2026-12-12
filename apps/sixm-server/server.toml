@@ -1,8 +1,18 @@
 # sixm server settings. A command-line flag of the same name wins over
 # what is here (`sixm-server --help` lists them). HOSTING.md explains it all.
 
-# Where players reach the server: a UDP port. Forward it on your router, or
-# use a tunnel (HOSTING.md).
+# Who can join:
+#   "home"      you, and people in your home
+#   "friends"   people you send the invite code to (type `invite`)
+#   "everyone"  anyone: it is on the public server list
+# None of them needs a tunnel or router settings. Typing `who friends` in the running server
+# changes it at once, and here.
+who = "home"
+# false: don't ask the router to open the port (UPnP). Players are still led
+# to you (HOSTING.md, part 3).
+open_port = true
+
+# The UDP port it listens on.
 bind = "0.0.0.0:30120"
 max_players = 32
 # Opt in to unique, saved character names across Free Roam and Story.
@@ -12,7 +22,7 @@ first_join = false
 # The world, the same for everyone in it.
 time = "12:00"     # the time of day at the start, HH:MM
 minute_ms = 2000   # real milliseconds a game minute; 0 stops the clock
-weather = ""       # "" leaves each player's own; or a weather type, such as "rain"
+weather = ""       # "" or "cycle": one changing weather for everyone; "none": each player's own; or a fixed one: sunny clear clouds overcast fog drizzle rain thunder hurricane
 ambient = true     # the game's people and traffic
 
 # The folder of resources: what makes this server's game (chat is one).
@@ -26,16 +36,15 @@ key = "sixm-server.key"
 # type `admin add <player>` into the server while they are in.
 
 [list]
-# true: put this server on the public server list, where players find it.
-enabled = false
+# How it looks on the server list and under F7.
 name = "my sixm server"
 description = ""
 tags = []          # e.g. ["eu", "chill"]
 # true: listed twice, "(free roam)" and "(story mode)", each with its own
 # player count. Needs the chat resource, which keeps the two apart.
 story = false
-# The address players should use, when it isn't the one the server's
-# heartbeats come from: a tunnel's, such as "something.playit.gg:12345".
+# Only with a tunnel (which few need: HOSTING.md, part 3): its address, such
+# as "something.playit.gg:12345".
 # public = ""
 # Another list than the public one.
 # site = "https://sixm-servers.vercel.app"

@@ -28,7 +28,7 @@ connection is closed and leaves as usual.
 
 1. If you do not have a character name, SixM opens a welcome screen when the game is ready. With a name saved, you can open the server browser with **F7** or **RB + D-pad Up**.
 2. Read the welcome card. Type a character name with the keyboard, then press **Enter** or pad **A**. **Esc** or pad **B** goes back. Names are 3–16 ASCII characters: letters, digits, single internal spaces, underscores or hyphens. Start and end with a letter or digit. \`player\` and \`unnamed\` are reserved.
-3. Choose Free Roam or Story Mode. If a mode change is needed, press **M** (pad **Y**) and restart the game. The server checks availability when you join. Capitalisation does not make a second name available. If the name is taken, choose another. Use the same installation to keep the same identity.
+3. Choose Free Roam or Story Mode. If a mode change is needed, press **M** (pad **Y**): the game loads your last save in the other mode and joins by itself, without a restart. Progress since that save is lost. The server checks availability when you join. Capitalisation does not make a second name available. If the name is taken, choose another. Use the same installation to keep the same identity.
 
 ### Quick commands
 
@@ -40,6 +40,11 @@ connection is closed and leaves as usual.
 | F8 | \`disconnect\` | Leave your session. |
 | Chat (T) | \`/help\`, \`/me <action>\` | See the server's chat commands or describe an action. |
 | Chat (T) | \`/w <player> <message>\` | Whisper to another player on servers with the default chat resource. |
+| F3 | Spawn menu | Spawn a car or change character. \`/ped reset\` restores yours. |
+| N (hold) | Proximity voice | Talk to players nearby. Change the key in Settings, under Controls, or with \`mod sixm bind talk <key>\` (\`mouse4\`, \`capslock\`, \`v\`). \`/voicerange whisper\|normal\|shout\` sets how far. |
+| H | Passenger seat | Get into a car as a passenger. |
+| Backtick | Player list | See who's online. |
+| Chat (T) | \`/car\`, \`/dv\`, \`/blips\`, \`/bug <what happened>\` | Spawn or remove a car, toggle player markers, report a bug. |
 
 Starter rules: respect other players; no harassment, cheats, or deliberate disruption. Follow any additional rules from the server host. Chat commands depend on the server's resources.
 

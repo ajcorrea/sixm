@@ -851,6 +851,16 @@ pub mod entity {
     pub const _SET_MATERIAL_FILL_LEVEL_FOR_ENTITY: u64 = 0x4d610e569969aa00;
     /// `void _UNPIN_MAP_ENTITY(int p0)`
     pub const _UNPIN_MAP_ENTITY: u64 = 0xc812a8a62d46387a;
+    /// `void _SET_ENTITY_ANGULAR_VELOCITY(Entity entity, Vector3 angularVelocity)`
+    ///
+    /// title+0x3C12E90, component vtable +0x150 (linear velocity is +0x148). World axes, rad/s; z is yaw, +
+    /// turns the heading up (counter-clockwise). Live 2026-12-11 on a parked car: +1 -> +0.02 rad, -3 ->
+    /// -0.13 rad before tyre friction stopped it, so set it every tick.
+    pub const _SET_ENTITY_ANGULAR_VELOCITY: u64 = 0x6c024422f1cac1ea;
+    /// `Vector3 _GET_ENTITY_ANGULAR_VELOCITY(Entity entity)`
+    ///
+    /// title+0x3C0A740. World axes, rad/s. Live 2026-12-11: reads small live values on parked cars.
+    pub const _GET_ENTITY_ANGULAR_VELOCITY: u64 = 0x9749c5ea51f1fb46;
 }
 
 /// The `EVENT` namespace.
@@ -1710,6 +1720,14 @@ pub mod misc {
     pub const _SHOULD_USE_METRIC_TEMPERATURE: u64 = 0x8a4554b000b550cd;
     /// `bool _SHOULD_USE_METRIC_WEIGHT()`
     pub const _SHOULD_USE_METRIC_WEIGHT: u64 = 0x1247a15d70dbea80;
+    /// `void _REQUEST_STORY_RESUME(uint32_t mode)`
+    ///
+    /// title+0x3C0F4D0 -> 0x2AFE990. Live 2026-12-12: with joaat('STORY000_RESUME') = 0x1DE05EB0 the title
+    /// loads the story's mode again from the last save (about 15 to 20 s), as Load Game in the pause menu
+    /// does; any other value is refused. Answers nothing (0) when it works. The mode's content is applied
+    /// anew. Until the loading screen has come and gone there is no script world: other natives can fault
+    /// (DOES_BLIP_EXIST did).
+    pub const _REQUEST_STORY_RESUME: u64 = 0xec53db2d723600cc;
 }
 
 /// The `NETWORK` namespace.
@@ -2807,6 +2825,13 @@ pub mod ped {
     ///
     /// Checked live 2026-12-08 with the item hashes of the ped's inventory. title+0x3E8BF70. Made-up name.
     pub const _IS_PED_WEARING_CLOTHING_ITEM: u64 = 0xb9548c32bd16dc09;
+    /// `void _SET_PED_DENSITY_MULTIPLIER_THIS_FRAME(float density)`
+    ///
+    /// title+0x4BD8960 -> 0x3B6D4F0. The main ambient ped density this frame (title+0x6DD5880, reset to 1
+    /// every frame); the wandering and scenario setters write its neighbours.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x20e10293d13add21;
 }
 
 /// The `PERSCHAR` namespace.
@@ -3007,6 +3032,11 @@ pub mod player {
     pub const _SPECIAL_ABILITY_SET_ACTIVATE: u64 = 0xd4ea5753445ebff9;
     /// `void _SPECIAL_ABILITY_SET_DISABLED(Entity p0, int p1, int p2)`
     pub const _SPECIAL_ABILITY_SET_DISABLED: u64 = 0x10fe878a519c8447;
+    /// `void _SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER(float cap)`
+    ///
+    /// title+0x4506C90 -> 0x3B6E490. Ceiling on ambient people density (title+0x6D31B58, 0..1, kept until
+    /// set again). Checked live 2026-12-12 (0.5 then 1.0).
+    pub const _SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER: u64 = 0x370cefe995818886;
 }
 
 /// The `POPULATION` namespace.
@@ -4045,6 +4075,48 @@ pub mod vehicle {
     ///
     /// title+0x4A839C0. Live 2026-12-08: follows SET_VEHICLE_ENGINE_ON off and on.
     pub const _GET_IS_VEHICLE_ENGINE_RUNNING: u64 = 0xd33613cfe552cf8a;
+    /// `bool IS_THIS_MODEL_A_CAR(uint64_t model)`
+    ///
+    /// title+0x4A89840. True when the 64-bit model is a car. Alphabetical between IS_THIS_MODEL_A_BOAT and
+    /// IS_THIS_MODEL_A_TRAIN. Checked live 2026-12-11 (seasparrow heli, dodo plane, bombora boat, default
+    /// car).
+    pub const IS_THIS_MODEL_A_CAR: u64 = 0x53852e42645e00e9;
+    /// `bool IS_THIS_MODEL_A_HELI(uint64_t model)`
+    ///
+    /// title+0x4A898A0. True when the 64-bit model is a helicopter. Alphabetical between
+    /// IS_THIS_MODEL_A_BOAT and IS_THIS_MODEL_A_TRAIN. Checked live 2026-12-11 (seasparrow heli, dodo
+    /// plane, bombora boat, default car).
+    pub const IS_THIS_MODEL_A_HELI: u64 = 0x6241eb3f464a92e9;
+    /// `bool IS_THIS_MODEL_A_PLANE(uint64_t model)`
+    ///
+    /// title+0x4A89960. True when the 64-bit model is a plane. Alphabetical between IS_THIS_MODEL_A_BOAT
+    /// and IS_THIS_MODEL_A_TRAIN. Checked live 2026-12-11 (seasparrow heli, dodo plane, bombora boat,
+    /// default car).
+    pub const IS_THIS_MODEL_A_PLANE: u64 = 0x535078529427c5e3;
+    /// `bool IS_THIS_MODEL_A_JETSKI(uint64_t model)`
+    ///
+    /// title+0x4A89900. True when the 64-bit model is a jetski (IS_THIS_MODEL_A_BOAT is true for jetskis
+    /// too). Alphabetical between IS_THIS_MODEL_A_HELI and IS_THIS_MODEL_A_PLANE. Checked live 2026-12-11
+    /// (seashark true, dodo false).
+    pub const IS_THIS_MODEL_A_JETSKI: u64 = 0xb9874e62fb539c94;
+    /// `void SET_HELI_BLADES_FULL_SPEED(Vehicle vehicle)`
+    ///
+    /// title+0x4A8FC00. Spins a helicopter's blades up to full speed at once. Between
+    /// SET_FORCE_VEHICLE_ENGINE_DAMAGE_BY_BULLET and SET_MISSION_TRAIN_AS_NO_LONGER_NEEDED in handler
+    /// order. Checked live 2026-12-12: a parked heli copy's still rotor turned.
+    pub const SET_HELI_BLADES_FULL_SPEED: u64 = 0xef04cb3267a60b06;
+    /// `void SET_HELI_BLADES_SPEED(Vehicle vehicle, float speed)`
+    ///
+    /// title+0x4A8FC60. Sets a helicopter's blade speed (0 to 1). Right after SET_HELI_BLADES_FULL_SPEED in
+    /// handler order. Checked live 2026-12-12: 0.0 stopped a spinning rotor.
+    pub const SET_HELI_BLADES_SPEED: u64 = 0xa8495f4e84092cc4;
+    /// `void _SET_VEHICLE_DENSITY_MULTIPLIER_CAP(float cap)`
+    ///
+    /// title+0x4A928F0 -> 0x3109200/0x3109210. Caps ambient traffic, moving (title+0xA4A7D1C) and parked
+    /// (title+0xA4A7D24), until set again: unlike the *_THIS_FRAME multipliers the game never resets it. 0
+    /// = no new ambient cars; 1 = the game's own. Checked live 2026-12-12 (both floats took 0.5, then 1.0).
+    /// Found by GotTwoApples' traffic notes.
+    pub const _SET_VEHICLE_DENSITY_MULTIPLIER_CAP: u64 = 0x5500241fdeffe663;
 }
 
 /// The `VOLUME` namespace.
@@ -4897,6 +4969,10 @@ pub use event::IS_SHOCKING_EVENT_IN_SPHERE;
 pub use camera::IS_SPHERE_VISIBLE;
 pub use draw::IS_TEXTURE_IN_DICT;
 pub use vehicle::IS_THIS_MODEL_A_BOAT;
+pub use vehicle::IS_THIS_MODEL_A_CAR;
+pub use vehicle::IS_THIS_MODEL_A_HELI;
+pub use vehicle::IS_THIS_MODEL_A_JETSKI;
+pub use vehicle::IS_THIS_MODEL_A_PLANE;
 pub use vehicle::IS_THIS_MODEL_A_TRAIN;
 pub use script::IS_THREAD_ACTIVE;
 pub use script::IS_THREAD_EXIT_REQUESTED;
@@ -5161,6 +5237,8 @@ pub use ped::SET_GROUP_FORMATION;
 pub use ped::SET_GROUP_FORMATION_SPACING;
 pub use ped::SET_GROUP_SEPARATION_RANGE;
 pub use streaming::SET_HD_AREA;
+pub use vehicle::SET_HELI_BLADES_FULL_SPEED;
+pub use vehicle::SET_HELI_BLADES_SPEED;
 pub use audio::SET_HORN_ENABLED;
 pub use ped::SET_IK_TARGET;
 pub use pad::SET_INPUT_EXCLUSIVE;
@@ -5680,6 +5758,7 @@ pub use weapon::_GET_DEFAULT_UNARMED_WEAPON_HASH;
 pub use propset::_GET_ENTITIES_FROM_PROP_SET;
 pub use entity::_GET_ENTITIES_IN_VOLUME;
 pub use entity::_GET_ENTITIES_NEAR_POINT;
+pub use entity::_GET_ENTITY_ANGULAR_VELOCITY;
 pub use entity::_GET_ENTITY_ANIM_CURRENT_TIME;
 pub use entity::_GET_ENTITY_CAN_BE_DAMAGED;
 pub use entity::_GET_ENTITY_CARRYING_FLAG;
@@ -5947,6 +6026,7 @@ pub use entity::_REQUEST_ENTITY_VISIBILITY_TRACKING;
 pub use ped::_REQUEST_MOTION_TYPE_ASSET;
 pub use ped::_REQUEST_PED_EMOTIONAL_PRESET;
 pub use propset::_REQUEST_PROP_SET_2;
+pub use misc::_REQUEST_STORY_RESUME;
 pub use script::_REQUEST_THREAD_EXIT;
 pub use ped::_RESERVE_AMBIENT_PEDS;
 pub use ped::_RESERVE_AMBIENT_PEDS_TOTAL;
@@ -5969,6 +6049,7 @@ pub use entity::_SET_CARRIABLE_PICKUP_LIGHT;
 pub use ped::_SET_CURRENT_DEFENSE_AGAINST_PLAYERS_MODIFIER;
 pub use law::_SET_CUSTOM_LAW_DISPATCH_RESPONSE;
 pub use player::_SET_DISABLE_PLAYER_WANTED_LEVEL;
+pub use entity::_SET_ENTITY_ANGULAR_VELOCITY;
 pub use entity::_SET_ENTITY_CARRYING_FLAG;
 pub use entity::_SET_ENTITY_COORDS_AND_HEADING;
 pub use entity::_SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET;
@@ -5988,6 +6069,7 @@ pub use inventory::_SET_ITEM_PROMPT_INFO_REQUEST;
 pub use graphics::_SET_LIGHTS_COLOR_FOR_ENTITY;
 pub use graphics::_SET_LIGHTS_INTENSITY_FOR_ENTITY;
 pub use entity::_SET_MATERIAL_FILL_LEVEL_FOR_ENTITY;
+pub use player::_SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER;
 pub use player::_SET_MAX_WANTED_LEVEL_2;
 pub use clock::_SET_MILLISECONDS_PER_GAME_MINUTE;
 pub use map::_SET_MINIMAP_FOW_SHOULD_UPDATE;
@@ -6012,6 +6094,7 @@ pub use ped::_SET_PED_COMBAT_STYLE;
 pub use ped::_SET_PED_COMBAT_STYLE_MOD;
 pub use ped::_SET_PED_DAMAGE_CLEANLINESS;
 pub use ped::_SET_PED_DEFENSIVE_SPHERE_ATTACHED_TO_ENTITY;
+pub use ped::_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME;
 pub use ped::_SET_PED_DESIRED_LOCO_MOTION_TYPE;
 pub use ped::_SET_PED_DESIRES_GROUP;
 pub use ped::_SET_PED_DRUNKNESS;
@@ -6050,6 +6133,7 @@ pub use ped::_SET_TOTAL_PED_DAMAGE_FROM_AI;
 pub use vehicle::_SET_TRAIN_DESTRUCTION_ENABLED;
 pub use vehicle::_SET_TRAIN_LEAVE_STATION;
 pub use vehicle::_SET_TRAIN_STOPS_FOR_STATIONS;
+pub use vehicle::_SET_VEHICLE_DENSITY_MULTIPLIER_CAP;
 pub use vehicle::_SET_VEHICLE_MUD_LEVEL;
 pub use vehicle::_SET_VEHICLE_ROAD_LINK_FORCED;
 pub use vehicle::_SET_VEHICLE_WET_LEVEL;
@@ -6492,6 +6576,8 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("ENTITY", "_SET_ENTITY_THREAT_TIER", 0x734164f8b4bc9453),
     ("ENTITY", "_SET_MATERIAL_FILL_LEVEL_FOR_ENTITY", 0x4d610e569969aa00),
     ("ENTITY", "_UNPIN_MAP_ENTITY", 0xc812a8a62d46387a),
+    ("ENTITY", "_SET_ENTITY_ANGULAR_VELOCITY", 0x6c024422f1cac1ea),
+    ("ENTITY", "_GET_ENTITY_ANGULAR_VELOCITY", 0x9749c5ea51f1fb46),
     ("EVENT", "IS_SHOCKING_EVENT_IN_SPHERE", 0xf9f29cab624b81e9),
     ("EVENT", "REMOVE_ALL_SHOCKING_EVENTS_OF_TYPE", 0xac7b6f4bee778c22),
     ("EVENT", "REMOVE_ALL_SHOCKING_EVENTS", 0xd546f23b2b85e973),
@@ -6852,6 +6938,7 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("MISC", "_SHOULD_USE_METRIC_MEASUREMENTS_2", 0x45adeef5a743238a),
     ("MISC", "_SHOULD_USE_METRIC_TEMPERATURE", 0x8a4554b000b550cd),
     ("MISC", "_SHOULD_USE_METRIC_WEIGHT", 0x1247a15d70dbea80),
+    ("MISC", "_REQUEST_STORY_RESUME", 0xec53db2d723600cc),
     ("NETWORK", "GET_NETWORK_TIME_ACCURATE", 0x06dff16076fdc044),
     ("NETWORK", "GET_NETWORK_TIME", 0x605594b785ab7801),
     ("NETWORK", "GET_TIME_DIFFERENCE", 0xe2b9000f5d3903fc),
@@ -7340,6 +7427,7 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("PED", "CLONE_PED", 0xf6bf758c39719d5a),
     ("PED", "_REMOVE_CLOTHING_ITEM_FROM_PED", 0xd91aa37e72b91618),
     ("PED", "_IS_PED_WEARING_CLOTHING_ITEM", 0xb9548c32bd16dc09),
+    ("PED", "_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME", 0x20e10293d13add21),
     ("PERSCHAR", "_CREATE_PERSISTENT_CHARACTER", 0x9a7c26aeb0891c98),
     ("PERSCHAR", "_DELETE_PERSCHAR", 0xb2a0083f03883a4b),
     ("PERSCHAR", "_FORCE_DESPAWN_PERSCHAR", 0x093c2d7884dfb077),
@@ -7422,6 +7510,7 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("PLAYER", "_SET_SPECIAL_ABILITY_TYPE", 0x5fa523dcff45ccc2),
     ("PLAYER", "_SPECIAL_ABILITY_SET_ACTIVATE", 0xd4ea5753445ebff9),
     ("PLAYER", "_SPECIAL_ABILITY_SET_DISABLED", 0x10fe878a519c8447),
+    ("PLAYER", "_SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER", 0x370cefe995818886),
     ("POPULATION", "DISABLE_AMBIENT_ROAD_POPULATION", 0x577da37a39233d5c),
     ("POPULATION", "ENABLE_AMBIENT_ROAD_POPULATION", 0x1add715e436f420b),
     ("POPULATION", "GET_NUM_MODELS_IN_POPULATION_SET", 0x2f1b8a9b5e1ce8e1),
@@ -7889,6 +7978,13 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("VEHICLE", "CREATE_VEHICLE", 0xe964952958def7b3),
     ("VEHICLE", "_GET_VEHICLE_DOOR_ANGLE_RATIO", 0x098a5d55219febd4),
     ("VEHICLE", "_GET_IS_VEHICLE_ENGINE_RUNNING", 0xd33613cfe552cf8a),
+    ("VEHICLE", "IS_THIS_MODEL_A_CAR", 0x53852e42645e00e9),
+    ("VEHICLE", "IS_THIS_MODEL_A_HELI", 0x6241eb3f464a92e9),
+    ("VEHICLE", "IS_THIS_MODEL_A_PLANE", 0x535078529427c5e3),
+    ("VEHICLE", "IS_THIS_MODEL_A_JETSKI", 0xb9874e62fb539c94),
+    ("VEHICLE", "SET_HELI_BLADES_FULL_SPEED", 0xef04cb3267a60b06),
+    ("VEHICLE", "SET_HELI_BLADES_SPEED", 0xa8495f4e84092cc4),
+    ("VEHICLE", "_SET_VEHICLE_DENSITY_MULTIPLIER_CAP", 0x5500241fdeffe663),
     ("VOLUME", "CREATE_VOLUME_AGGREGATE", 0x2ed60ef9a6090a3e),
     ("VOLUME", "DELETE_VOLUME", 0xa3b9c5acbc079810),
     ("VOLUME", "DOES_VOLUME_EXIST", 0x124ccd5c6d5872f4),

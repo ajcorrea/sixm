@@ -3,27 +3,52 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use larp_mod_api::{Args, Mod, Vector3, game, natives as n};
+use larp_mod_api::{Args, Mod, Vector3, natives as n};
 use larp_net::View;
 
 pub(crate) const RESOURCE: &str = "playerblips";
-const RADIUS: f32 = 180.0;
-const STALE: Duration = Duration::from_secs(2);
+// Distant peers send positions about once a second; tolerate a few lost updates.
+const STALE: Duration = Duration::from_secs(5);
 const UPDATE_INTERVAL: Duration = Duration::from_millis(250);
-const MAX_MARKERS: usize = 16;
+const MAX_MARKERS: usize = 64;
 const ADD_PER_UPDATE: usize = 3;
-// The title's own positional marker (RVA 0x3b44bd7) adds both
-// modifiers immediately after creation (RVAs 0x3b44bec and 0x3b44bfc).
-const STYLE: u32 = 0x9a7f_b0bf;
-const MODIFIERS: [u32; 2] = [0x6097_d231, 0x89d6_9af9];
+/// `blip_style_companion`: one of the styles the pause map's Personal list
+/// takes (its filter looks for a listed style among all those a marker has,
+/// title+0x2A72CC0), so a player has a row there to pick and cycle to. Alone
+/// it is teal and sticks to the edge of the minimap.
+const STYLE: u32 = 0x1936_5607;
+/// `blip_style_friendly` on top: a blue dot, only on the maps themselves.
+const LOOK: u32 = 0xfaab_68a9;
+/// `(handle, text)`: the label shown when the marker is pointed at.
+const SET_LABEL: u64 = 0x6D50_6409_F43F_5177;
 
-fn apply_title_modifiers(mut apply: impl FnMut(u32) -> bool) -> bool {
-    let mut ok = true;
-    for h in MODIFIERS {
-        ok &= apply(h);
-    }
-    ok
+/// The text object [`SET_LABEL`] reads (title+0x2055010): at +18h a provider
+/// whose fourth method gives the C string, which the title copies.
+#[repr(C)]
+struct Provider {
+    methods: *const [usize; 4],
+    text: *const std::ffi::c_char,
 }
+extern "system" fn provided(this: *const Provider, _: u64) -> *const std::ffi::c_char {
+    // SAFETY: the title calls it with the provider `label` gave it.
+    unsafe { (*this).text }
+}
+
+/// A name as a label: the title reads `~` and `<` as markup.
+fn label_text(name: &str) -> String {
+    let t: String = name.chars().filter(|c| !c.is_control() && !matches!(c, '~' | '<' | '>')).take(32).collect();
+    let t = t.trim();
+    if t.is_empty() { "Player".to_owned() } else { t.to_owned() }
+}
+
+fn label(m: &Mod, handle: i32, name: &str) -> bool {
+    let Ok(text) = std::ffi::CString::new(label_text(name)) else { return false };
+    let methods = [0, 0, 0, provided as *const () as usize];
+    let provider = Provider { methods: &methods, text: text.as_ptr() };
+    let mut object = [0u64, 0, 0, &raw const provider as u64];
+    m.call(SET_LABEL, &Args::new().int(handle).ptr(object.as_mut_ptr())).is_some()
+}
+
 type Pos = [f32; 3];
 
 fn valid(pos: Pos) -> bool {
@@ -33,13 +58,10 @@ fn valid(pos: Pos) -> bool {
 fn d2(a: Pos, b: Pos) -> f32 {
     a.into_iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
 }
-fn nearby(view: &View, here: Pos, now: Instant) -> Vec<(u32, Pos)> {
+fn map_targets(view: &View, now: Instant) -> Vec<(u32, Pos)> {
     let Some(me) = view.id.filter(|&id| id != 0) else {
         return Vec::new();
     };
-    if !valid(here) {
-        return Vec::new();
-    }
     let mut out: Vec<_> = view
         .states
         .iter()
@@ -53,28 +75,26 @@ fn nearby(view: &View, here: Pos, now: Instant) -> Vec<(u32, Pos)> {
             {
                 return None;
             }
-            let distance = d2(here, state.pos);
-            (distance <= RADIUS * RADIUS).then_some((distance, id, state.pos))
+            Some((id, state.pos))
         })
         .collect();
-    out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    out.into_iter()
-        .take(MAX_MARKERS)
-        .map(|(_, id, pos)| (id, pos))
-        .collect()
+    // Stable admission, independent of distance or local ped availability.
+    out.sort_unstable_by_key(|&(id, _)| id);
+    out.truncate(MAX_MARKERS);
+    out
 }
 
 trait Backend {
     fn add(&mut self, pos: Pos) -> Option<i32>;
     fn exists(&self, handle: i32) -> bool;
-    fn configure(&mut self, _handle: i32) -> bool {
+    fn name(&mut self, _handle: i32, _player: u32) -> bool {
         true
     }
     fn move_to(&mut self, handle: i32, pos: Pos) -> bool;
     fn remove(&mut self, handle: i32);
 }
 
-struct Native<'a>(&'a Mod);
+struct Native<'a>(&'a Mod, Option<&'a View>);
 fn vec(pos: Pos) -> Vector3 {
     Vector3::new(pos[0], pos[1], pos[2])
 }
@@ -87,14 +107,14 @@ impl Backend for Native<'_> {
                 &Args::new().int(STYLE as i32).vector(vec(pos)),
             )?
             .int();
-        (h != 0 && self.exists(h)).then_some(h)
+        if h == 0 || !self.exists(h) {
+            return None;
+        }
+        let _ = self.0.call(n::BLIP_ADD_MODIFIER, &Args::new().int(h).int(LOOK as i32));
+        Some(h)
     }
-    fn configure(&mut self, handle: i32) -> bool {
-        apply_title_modifiers(|hash| {
-            self.0
-                .call(n::BLIP_ADD_MODIFIER, &Args::new().int(handle).hash(hash))
-                .is_some_and(|r| r.bool())
-        })
+    fn name(&mut self, handle: i32, player: u32) -> bool {
+        self.1.and_then(|v| v.players.get(&player)).is_some_and(|p| label(self.0, handle, &p.name))
     }
     fn exists(&self, handle: i32) -> bool {
         self.0
@@ -121,6 +141,7 @@ pub(crate) fn supported(m: &Mod) -> bool {
     [
         n::BLIP_ADD_FOR_COORDS,
         n::BLIP_ADD_MODIFIER,
+        SET_LABEL,
         n::SET_BLIP_COORDS,
         n::DOES_BLIP_EXIST,
         n::REMOVE_BLIP,
@@ -139,7 +160,7 @@ pub(crate) struct PlayerBlips {
     last: Option<Instant>,
     targets: usize,
     add_failed: u32,
-    modifiers_failed: u32,
+    names_failed: u32,
 }
 impl PlayerBlips {
     fn drop_all(&mut self, engine: &mut impl Backend) {
@@ -151,30 +172,44 @@ impl PlayerBlips {
     }
     pub(crate) fn report(&self, m: &Mod, enabled: bool) -> String {
         format!(
-            "Player blips: {} | natives {} | nearby {} | live {} | create failed {} | modifiers failed {}",
+            "Player blips: {} | natives {} | targets {} | live {} | create failed {} | names failed {} | {}",
             if enabled { "on" } else { "off" },
             if supported(m) { "ready" } else { "missing" },
             self.targets,
             self.live.len(),
             self.add_failed,
-            self.modifiers_failed
+            self.names_failed,
+            crate::map_visibility::report()
         )
     }
+    /// Removes them all, the map up or not: for when no later tick would.
     pub(crate) fn clear(&mut self, m: &Mod) {
-        self.drop_all(&mut Native(m));
+        self.drop_all(&mut Native(m, None));
+    }
+    /// Removes them all, once the map is down ([`Self::tick`] comes back here).
+    pub(crate) fn retire(&mut self, m: &Mod) {
+        if !self.live.is_empty() && !crate::map_visibility::open() {
+            self.clear(m);
+        }
     }
 
-    fn reconcile(&mut self, target: &[(u32, Pos)], engine: &mut impl Backend) {
+    /// With `map_open` markers only move: a player who went keeps theirs and
+    /// one who came gets theirs once it is closed. The map's list loses its
+    /// highlight and its place when a row is added or removed, and keeps
+    /// showing the name of a picked marker that is gone.
+    fn reconcile(&mut self, target: &[(u32, Pos)], map_open: bool, engine: &mut impl Backend) {
         self.targets = target.len().min(MAX_MARKERS);
         self.live.retain(|id, marker| {
             if target.iter().any(|(other, _)| other == id) {
                 engine.exists(marker.handle)
+            } else if map_open {
+                true
             } else {
                 engine.remove(marker.handle);
                 false
             }
         });
-        let mut budget = ADD_PER_UPDATE;
+        let mut budget = if map_open { 0 } else { ADD_PER_UPDATE };
         for &(id, pos) in target.iter().take(MAX_MARKERS) {
             if let Some(marker) = self.live.get_mut(&id) {
                 if d2(marker.pos, pos) >= 0.1225 && engine.move_to(marker.handle, pos) {
@@ -183,8 +218,8 @@ impl PlayerBlips {
             } else if budget > 0 {
                 budget -= 1;
                 if let Some(handle) = engine.add(pos) {
-                    if !engine.configure(handle) {
-                        self.modifiers_failed = self.modifiers_failed.saturating_add(1);
+                    if !engine.name(handle, id) {
+                        self.names_failed = self.names_failed.saturating_add(1);
                     }
                     self.live.insert(id, Marker { handle, pos });
                 } else {
@@ -196,7 +231,7 @@ impl PlayerBlips {
 
     pub(crate) fn tick(&mut self, m: &Mod, enabled: bool, view: Option<&View>) {
         let Some(view) = view.filter(|v| enabled && v.id.is_some() && !crate::tp::busy()) else {
-            self.clear(m);
+            self.retire(m);
             return;
         };
         let now = Instant::now();
@@ -207,12 +242,8 @@ impl PlayerBlips {
             return;
         }
         self.last = Some(now);
-        let Some(here) = game::player_ped(m).and_then(|me| game::coords(m, me)) else {
-            self.clear(m);
-            return;
-        };
-        let targets = nearby(view, [here.x, here.y, here.z], now);
-        self.reconcile(&targets, &mut Native(m));
+        let targets = map_targets(view, now);
+        self.reconcile(&targets, crate::map_visibility::open(), &mut Native(m, Some(view)));
     }
 }
 
@@ -221,13 +252,10 @@ mod tests {
     use super::*;
     use larp_net::{PlayerInfo, PlayerState};
     #[test]
-    fn applies_both_title_modifiers_even_if_the_first_fails() {
-        let mut applied = Vec::new();
-        assert!(!apply_title_modifiers(|h| {
-            applied.push(h);
-            h != 0x6097_d231
-        }));
-        assert_eq!(applied, [0x6097_d231, 0x89d6_9af9]);
+    fn a_label_is_plain_text() {
+        assert_eq!(label_text(" a~r~b<i>c\n "), "arbic");
+        assert_eq!(label_text("~~"), "Player");
+        assert_eq!(label_text(&"x".repeat(99)).len(), 32);
     }
     #[derive(Default)]
     struct Mock {
@@ -235,7 +263,7 @@ mod tests {
         handles: BTreeMap<i32, Pos>,
         moved: usize,
         removed: usize,
-        configured: Vec<i32>,
+        named: Vec<(i32, u32)>,
     }
     impl Backend for Mock {
         fn add(&mut self, pos: Pos) -> Option<i32> {
@@ -243,8 +271,8 @@ mod tests {
             self.handles.insert(self.next, pos);
             Some(self.next)
         }
-        fn configure(&mut self, id: i32) -> bool {
-            self.configured.push(id);
+        fn name(&mut self, id: i32, player: u32) -> bool {
+            self.named.push((id, player));
             true
         }
         fn exists(&self, id: i32) -> bool {
@@ -266,13 +294,13 @@ mod tests {
     }
 
     #[test]
-    fn radar_targets_only_fresh_nearby_remote_players_and_caps_the_list() {
+    fn map_keeps_distant_players_for_five_seconds_and_caps_the_live_roster() {
         let now = Instant::now();
         let mut v = View {
             id: Some(1),
             ..View::default()
         };
-        for id in 1..=25 {
+        for id in 1..=70 {
             if id != 5 {
                 v.players.insert(
                     id,
@@ -284,14 +312,14 @@ mod tests {
                 );
             }
             let pos = match id {
-                2 => [RADIUS + 1.0, 0.0, 0.0],
+                2 => [8_000.0, 0.0, 0.0],
                 3 => [f32::NAN, 0.0, 0.0],
                 _ => [id as f32, 0.0, 0.0],
             };
-            let t = if id == 4 {
-                now - STALE - Duration::from_millis(1)
-            } else {
-                now
+            let t = match id {
+                2 => now - Duration::from_secs(5),
+                4 => now - Duration::from_millis(5_001),
+                _ => now,
             };
             v.states.insert(
                 id,
@@ -304,12 +332,15 @@ mod tests {
                 ),
             );
         }
-        let targets = nearby(&v, [0.0; 3], now);
+        let targets = map_targets(&v, now);
         assert_eq!(targets.len(), MAX_MARKERS);
-        assert_eq!(targets[0].0, 6);
-        assert_eq!(targets[15].0, 21);
+        assert_eq!(targets[0], (2, [8_000.0, 0.0, 0.0]));
+        assert_eq!(targets.last().unwrap().0, 68);
+        assert!(targets.iter().all(|(id, _)| ![1, 3, 4, 5].contains(id)));
+        v.players.remove(&2);
+        assert!(!map_targets(&v, now).iter().any(|&(id, _)| id == 2));
         v.id = None;
-        assert!(nearby(&v, [0.0; 3], now).is_empty());
+        assert!(map_targets(&v, now).is_empty());
     }
 
     #[test]
@@ -317,15 +348,29 @@ mod tests {
         let mut engine = Mock::default();
         let mut tracker = PlayerBlips::default();
         let target = [(2, [1.0; 3]), (3, [2.0; 3])];
-        tracker.reconcile(&target, &mut engine);
-        tracker.reconcile(&target, &mut engine);
+        tracker.reconcile(&target, false, &mut engine);
+        tracker.reconcile(&target, false, &mut engine);
         assert_eq!((engine.next, engine.moved), (2, 0));
-        assert_eq!(engine.configured, [1, 2]);
-        tracker.reconcile(&[(2, [2.0; 3])], &mut engine);
+        assert_eq!(engine.named, [(1, 2), (2, 3)]);
+        tracker.reconcile(&[(2, [2.0; 3])], false, &mut engine);
         assert_eq!((engine.next, engine.moved, engine.removed), (2, 1, 1));
         tracker.drop_all(&mut engine);
         assert!(engine.handles.is_empty());
         assert_eq!(engine.removed, 2);
+    }
+
+    #[test]
+    fn the_list_stays_as_it_is_while_the_map_is_open() {
+        let mut engine = Mock::default();
+        let mut tracker = PlayerBlips::default();
+        tracker.reconcile(&[(2, [1.0; 3]), (3, [2.0; 3])], false, &mut engine);
+        tracker.reconcile(&[(3, [5.0; 3]), (4, [6.0; 3])], true, &mut engine);
+        assert_eq!((engine.removed, engine.moved, engine.handles.len()), (0, 1, 2));
+        // Back before the map closes: the same marker, not a second one.
+        tracker.reconcile(&[(2, [4.0; 3]), (3, [5.0; 3])], true, &mut engine);
+        assert_eq!((engine.next, engine.moved), (2, 2));
+        tracker.reconcile(&[(3, [5.0; 3]), (4, [6.0; 3])], false, &mut engine);
+        assert_eq!((engine.next, engine.removed, engine.handles.len()), (3, 1, 2));
     }
 
     #[test]
@@ -335,10 +380,10 @@ mod tests {
         let targets: Vec<_> = (1..=MAX_MARKERS as u32)
             .map(|i| (i, [i as f32; 3]))
             .collect();
-        tracker.reconcile(&targets, &mut engine);
+        tracker.reconcile(&targets, false, &mut engine);
         assert_eq!(engine.next as usize, ADD_PER_UPDATE);
         engine.handles.remove(&1);
-        tracker.reconcile(&targets, &mut engine);
+        tracker.reconcile(&targets, false, &mut engine);
         assert!(tracker.live[&1].handle > ADD_PER_UPDATE as i32);
         assert!(tracker.live.len() < MAX_MARKERS);
     }

@@ -13,6 +13,11 @@ use std::ffi::c_void;
 use larp_mod_api::Mod;
 use crate::native_guards as guards;
 
+#[path = "drawable_health.rs"]
+mod drawable_health;
+pub(crate) fn admits_drawable(player: bool) -> bool { drawable_health::admits(player) }
+pub(super) fn drawable_sample() -> Result<String, String> { drawable_health::sample() }
+
 /// The title's image: the same name for every copy of this build.
 const IMAGE: &[u8] = b"larp-image-b99f876b74d4a77f.dll\0";
 /// `mov rax,[rdi+10h]; mov r12,0FFFFFFFF00000000h; cmp byte [rax+28h],0; js`
@@ -146,6 +151,22 @@ pub fn apply(m: &Mod) {
     } else {
         m.log("crashfix: vehicle part physics: frame changed; no guard");
     }
+    let link_gone = unsafe { std::slice::from_raw_parts((base + guards::LINK_GONE) as *const u8, guards::LINK_GONE_BYTES.len()) };
+    if link_gone == guards::LINK_GONE_BYTES {
+        patch(m, "linked object", base + guards::LINK_AT, &guards::LINK_BYTES, guards::LINK_BYTES.len(),
+            &guards::link(base + guards::LINK_AT + guards::LINK_BYTES.len(), base + guards::LINK_GONE));
+    } else {
+        m.log("crashfix: linked object: the way out changed; no guard");
+    }
+    let no_ground = unsafe { std::slice::from_raw_parts((base + guards::GROUND_NONE) as *const u8, guards::GROUND_NONE_BYTES.len()) };
+    if no_ground == guards::GROUND_NONE_BYTES {
+        patch(m, "ground check", base + guards::GROUND_AT, &guards::GROUND_BYTES, guards::GROUND_BYTES.len(),
+            &guards::ground(base + guards::GROUND_AT + guards::GROUND_BYTES.len(), base + guards::GROUND_NONE));
+    } else {
+        m.log("crashfix: ground check: the way out changed; no guard");
+    }
+    patch(m, "world unload", base + guards::DESTROY_AT, &guards::DESTROY_BYTES, guards::DESTROY_BYTES.len(),
+        &guards::destroy(base + guards::DESTROY_AT + guards::DESTROY_BYTES.len(), base + guards::REGISTERED));
     // Keep the original missing-contact continuation: it writes the loop's
     // zero vector, then runs the normal per-part cleanup and next iteration.
     let empty_contact = unsafe { std::slice::from_raw_parts(

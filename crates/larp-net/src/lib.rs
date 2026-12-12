@@ -15,14 +15,19 @@
 #[allow(dead_code)]
 mod ambient_registry;
 pub mod client;
+mod feed;
 pub mod identity;
 pub mod list;
+pub mod meet;
+pub mod nearby;
+pub mod portmap;
+pub mod socket;
 pub mod proto;
 pub mod server;
 pub mod update;
 pub mod tls;
 
-pub use client::{Client, Event, HISTORY, View};
+pub use client::{Client, Event, Farewell, HISTORY, View};
 pub use identity::Identity;
 pub use proto::{Bundle, MAX_POSE, EntityRef, Impact, ImpactKind, NO_SEAT, PARKED_TAG, ResourceRef, NetObject, VehiclePaint, ObjectKind, PlayerInfo, PlayerState, World, flags};
 
@@ -353,6 +358,21 @@ mod tests {
         let spam = told.0.lock().unwrap().iter().filter(|l| l.contains("spam")).count();
         assert_eq!(spam, 3, "5 at once, 2 used before");
 
+        // A big one comes whole too, and the rest is not held up by it.
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("big.txt".to_owned(), "x\n".repeat(crate::proto::MAX_INLINE_BUNDLE));
+        let big = Bundle::new("big", vec![], files);
+        handle.start_resource(big.clone());
+        a.fetch("big");
+        let mut e = Vec::new();
+        for _ in 0..20 {
+            e.extend(events(&a, 100));
+            if e.iter().any(|e| matches!(e, Event::Bundle(_))) { break; }
+        }
+        assert!(e.iter().any(|e| matches!(e, Event::Bundle(b) if *b == big && b.is_whole())));
+        handle.stop_resource("big");
+        events(&a, 100);
+
         // A changed resource and a stopped one reach those in.
         let mut files = bundle.files.clone();
         files.insert("client.luau".into(), "print('changed')".into());
@@ -438,6 +458,78 @@ mod tests {
         assert!(!watcher.events().iter().any(|e| matches!(e, Event::Left(_))), "no one left");
         assert!(watcher.view().players.contains_key(&first));
         drop((b, watcher, server));
+    }
+
+    /// The game ends: the server hears why at once, not "timed out" after 15 s,
+    /// and the others see them leave.
+    #[test]
+    fn a_game_that_ends_says_why() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+        let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = said.clone();
+        let server = rt.block_on(server::start(options, move |l| log.lock().unwrap().push(l.to_owned()))).unwrap();
+        let addr = server.addr.to_string();
+        let watcher = Client::connect(&addr, "w", Identity::generate().unwrap()).unwrap();
+        wait_for(&watcher, |v| v.id.is_some());
+        for (code, why) in [(Some(0), "closed the game"), (Some(0xC000_0005), "the game crashed (c0000005)"), (Some(0x887A_0005), "the graphics card stopped (887a0005)"), (None, "said bye")] {
+            let c = Client::connect(&addr, "c", Identity::generate().unwrap()).unwrap();
+            let id = wait_for(&c, |v| v.id.is_some()).id.unwrap();
+            wait_for(&watcher, |v| v.players.contains_key(&id));
+            let began = Instant::now();
+            assert!(c.farewell().say(code, Duration::from_secs(2)), "the server had it");
+            assert!(began.elapsed() < Duration::from_secs(1), "at once");
+            wait_for(&watcher, |v| !v.players.contains_key(&id));
+            let until = Instant::now() + Duration::from_secs(2);
+            while !said.lock().unwrap().iter().any(|l| l.ends_with(&format!("#{id} c out: {why}"))) {
+                assert!(Instant::now() < until, "{why}: {:?}", said.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Over now: asking again does not hold the game up.
+            let began = Instant::now();
+            let _ = c.farewell().say(code, Duration::from_secs(2));
+            assert!(began.elapsed() < Duration::from_secs(1));
+        }
+        drop((watcher, server));
+    }
+
+    /// Clients and servers before and after the exit code understand each other.
+    #[test]
+    fn a_goodbye_is_read_with_or_without_a_code() {
+        let read = |t: &str| serde_json::from_str::<proto::ClientMsg>(t).unwrap();
+        assert_eq!(read(r#"{"t":"bye"}"#), proto::ClientMsg::Bye { code: None });
+        assert_eq!(read(r#"{"t":"bye","code":5}"#), proto::ClientMsg::Bye { code: Some(5) });
+        assert_eq!(serde_json::to_string(&proto::ClientMsg::Bye { code: None }).unwrap(), r#"{"t":"bye"}"#);
+        // What servers before build 169 read it as.
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Old { Bye }
+        assert_eq!(serde_json::from_str::<Old>(r#"{"t":"bye","code":5}"#).unwrap(), Old::Bye);
+    }
+
+    /// A server in one's own home, joined from the list: its internet address
+    /// leads nowhere from inside, and the join works all the same.
+    #[test]
+    fn ones_own_server_is_joined_from_the_list() {
+        let (rt, server, addr) = serve();
+        let port = addr.rsplit_once(':').unwrap().1.parse().unwrap();
+        let about = nearby::About::default();
+        about.set(&[(list::Listing { name: "mine".into(), fingerprint: server.fingerprint.clone(), ..Default::default() }, "k".into())], port);
+        about.known_as("192.0.2.50:30120");
+        assert!(rt.block_on(nearby::answer([0, 0, 0, 0].into(), about)));
+        // 192.0.2.0/24 is for documentation: no one is ever there.
+        let began = Instant::now();
+        let listed = Client::connect_pinned("192.0.2.50:30120", "host", Identity::generate().unwrap(), Some(&server.fingerprint)).unwrap();
+        assert!(wait_for(&listed, |v| v.id.is_some()).id.is_some());
+        assert!(began.elapsed() < Duration::from_secs(2));
+        let typed = Client::connect("192.0.2.50:30120", "typed", Identity::generate().unwrap()).unwrap();
+        assert!(wait_for(&typed, |v| v.id.is_some()).id.is_some(), "by its internet address too");
+        drop((listed, typed));
+        // Another server's certificate is not taken for it.
+        let other = Client::connect_pinned("192.0.2.51:30120", "x", Identity::generate().unwrap(), Some(&"00".repeat(32))).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(other.view().id.is_none());
+        drop((other, server));
     }
 
     /// Players ping each other on their own: the list has round trips
@@ -1201,5 +1293,33 @@ mod tests {
         let after = populations(&[(2, [50.0, 0.0, 0.0]), (4, [60.0, 0.0, 0.0])], &p);
         assert_eq!(after[&2], None);
         assert_eq!(after[&4], Some(2));
+    }
+
+    #[test]
+    fn a_passenger_shows_their_drivers_population() {
+        use crate::server::{populations_riding, rides};
+        let none = std::collections::BTreeMap::new();
+        // #1 joined first and rides with #2 (a player's own car: no shared
+        // object, the same model 12 m away); #3 is nearby on foot.
+        let cars = [(1, [0.0, 12.0, 0.0], 7u64, false, 0i8, None), (2, [0.0, 0.0, 0.0], 7, true, -1, None)];
+        let r = rides(&cars);
+        assert_eq!(r.get(&1), Some(&2));
+        let at = [(1, [0.0, 12.0, 0.0]), (2, [0.0, 0.0, 0.0]), (3, [30.0, 0.0, 0.0])];
+        let p = populations_riding(&at, &none, &r);
+        assert_eq!(p[&2], None, "the driver runs their own");
+        assert_eq!(p[&1], Some(2), "the passenger shows the driver's");
+        assert_eq!(p[&3], Some(2), "others nearby too, not a passenger's");
+        // A driver who shows another's: the passenger shows that one too.
+        let at = [(1, [0.0, 12.0, 0.0]), (2, [0.0, 0.0, 0.0]), (0, [50.0, 0.0, 0.0])];
+        let p = populations_riding(&at, &none, &r);
+        assert_eq!((p[&2], p[&1]), (Some(0), Some(0)));
+        // Another model, or too far, is no ride; nor is a driver who left.
+        assert!(rides(&[(1, [0.0, 12.0, 0.0], 8, false, 0, None), (2, [0.0; 3], 7, true, -1, None)]).is_empty());
+        assert!(rides(&[(1, [0.0, 90.0, 0.0], 7, false, 0, None), (2, [0.0; 3], 7, true, -1, None)]).is_empty());
+        let p = populations_riding(&[(1, [0.0; 3]), (3, [30.0, 0.0, 0.0])], &none, &r);
+        assert_eq!((p[&1], p[&3]), (None, Some(1)));
+        // The same shared car wins over a nearer driver of the same model.
+        let r = rides(&[(1, [0.0; 3], 7, false, 1, Some(9)), (2, [1.0, 0.0, 0.0], 7, true, -1, None), (4, [20.0, 0.0, 0.0], 7, true, -1, Some(9))]);
+        assert_eq!(r.get(&1), Some(&4));
     }
 }

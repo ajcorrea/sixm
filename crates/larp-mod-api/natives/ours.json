@@ -348,6 +348,19 @@
     }
    ],
    "comment": "Checked live 2026-12-08 with the item hashes of the ped's inventory. title+0x3E8BF70. Made-up name."
+  },
+  {
+   "name": "_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME",
+   "hash": "0x20e10293d13add21",
+   "return_type": "void",
+   "params": [
+    {
+     "type": "float",
+     "name": "density"
+    }
+   ],
+   "comment": "title+0x4BD8960 -> 0x3B6D4F0. The main ambient ped density this frame (title+0x6DD5880, reset to 1 every frame); the wandering and scenario setters write its neighbours.",
+   "tested": false
   }
  ],
  "VEHICLE": [
@@ -492,6 +505,101 @@
    ],
    "refines": true,
    "comment": "(vehicle, on, instantly, disableAutoStart). Live 2026-12-08: turning off needs disableAutoStart true, or a seated driver starts it again."
+  },
+  {
+   "name": "IS_THIS_MODEL_A_CAR",
+   "hash": "0x53852e42645e00e9",
+   "return_type": "bool",
+   "params": [
+    {
+     "type": "uint64_t",
+     "name": "model"
+    }
+   ],
+   "comment": "title+0x4A89840. True when the 64-bit model is a car. Alphabetical between IS_THIS_MODEL_A_BOAT and IS_THIS_MODEL_A_TRAIN. Checked live 2026-12-11 (seasparrow heli, dodo plane, bombora boat, default car).",
+   "tested": true
+  },
+  {
+   "name": "IS_THIS_MODEL_A_HELI",
+   "hash": "0x6241eb3f464a92e9",
+   "return_type": "bool",
+   "params": [
+    {
+     "type": "uint64_t",
+     "name": "model"
+    }
+   ],
+   "comment": "title+0x4A898A0. True when the 64-bit model is a helicopter. Alphabetical between IS_THIS_MODEL_A_BOAT and IS_THIS_MODEL_A_TRAIN. Checked live 2026-12-11 (seasparrow heli, dodo plane, bombora boat, default car).",
+   "tested": true
+  },
+  {
+   "name": "IS_THIS_MODEL_A_PLANE",
+   "hash": "0x535078529427c5e3",
+   "return_type": "bool",
+   "params": [
+    {
+     "type": "uint64_t",
+     "name": "model"
+    }
+   ],
+   "comment": "title+0x4A89960. True when the 64-bit model is a plane. Alphabetical between IS_THIS_MODEL_A_BOAT and IS_THIS_MODEL_A_TRAIN. Checked live 2026-12-11 (seasparrow heli, dodo plane, bombora boat, default car).",
+   "tested": true
+  },
+  {
+   "name": "IS_THIS_MODEL_A_JETSKI",
+   "hash": "0xb9874e62fb539c94",
+   "return_type": "bool",
+   "params": [
+    {
+     "type": "uint64_t",
+     "name": "model"
+    }
+   ],
+   "comment": "title+0x4A89900. True when the 64-bit model is a jetski (IS_THIS_MODEL_A_BOAT is true for jetskis too). Alphabetical between IS_THIS_MODEL_A_HELI and IS_THIS_MODEL_A_PLANE. Checked live 2026-12-11 (seashark true, dodo false).",
+   "tested": true
+  },
+  {
+   "name": "SET_HELI_BLADES_FULL_SPEED",
+   "hash": "0xef04cb3267a60b06",
+   "return_type": "void",
+   "params": [
+    {
+     "type": "Vehicle",
+     "name": "vehicle"
+    }
+   ],
+   "comment": "title+0x4A8FC00. Spins a helicopter's blades up to full speed at once. Between SET_FORCE_VEHICLE_ENGINE_DAMAGE_BY_BULLET and SET_MISSION_TRAIN_AS_NO_LONGER_NEEDED in handler order. Checked live 2026-12-12: a parked heli copy's still rotor turned.",
+   "tested": true
+  },
+  {
+   "name": "SET_HELI_BLADES_SPEED",
+   "hash": "0xa8495f4e84092cc4",
+   "return_type": "void",
+   "params": [
+    {
+     "type": "Vehicle",
+     "name": "vehicle"
+    },
+    {
+     "type": "float",
+     "name": "speed"
+    }
+   ],
+   "comment": "title+0x4A8FC60. Sets a helicopter's blade speed (0 to 1). Right after SET_HELI_BLADES_FULL_SPEED in handler order. Checked live 2026-12-12: 0.0 stopped a spinning rotor.",
+   "tested": true
+  },
+  {
+   "name": "_SET_VEHICLE_DENSITY_MULTIPLIER_CAP",
+   "hash": "0x5500241fdeffe663",
+   "return_type": "void",
+   "params": [
+    {
+     "type": "float",
+     "name": "cap"
+    }
+   ],
+   "comment": "title+0x4A928F0 -> 0x3109200/0x3109210. Caps ambient traffic, moving (title+0xA4A7D1C) and parked (title+0xA4A7D24), until set again: unlike the *_THIS_FRAME multipliers the game never resets it. 0 = no new ambient cars; 1 = the game's own. Checked live 2026-12-12 (both floats took 0.5, then 1.0). Found by GotTwoApples' traffic notes.",
+   "tested": true
   }
  ],
  "OBJECT": [
@@ -787,6 +895,36 @@
     }
    ],
    "comment": "Works; the blast hurts people near. Entity health then 0 and IS_ENTITY_DEAD true."
+  },
+  {
+   "name": "_SET_ENTITY_ANGULAR_VELOCITY",
+   "hash": "0x6c024422f1cac1ea",
+   "tested": true,
+   "return_type": "void",
+   "params": [
+    {
+     "type": "Entity",
+     "name": "entity"
+    },
+    {
+     "type": "Vector3",
+     "name": "angularVelocity"
+    }
+   ],
+   "comment": "title+0x3C12E90, component vtable +0x150 (linear velocity is +0x148). World axes, rad/s; z is yaw, + turns the heading up (counter-clockwise). Live 2026-12-11 on a parked car: +1 -> +0.02 rad, -3 -> -0.13 rad before tyre friction stopped it, so set it every tick."
+  },
+  {
+   "name": "_GET_ENTITY_ANGULAR_VELOCITY",
+   "hash": "0x9749c5ea51f1fb46",
+   "tested": true,
+   "return_type": "Vector3",
+   "params": [
+    {
+     "type": "Entity",
+     "name": "entity"
+    }
+   ],
+   "comment": "title+0x3C0A740. World axes, rad/s. Live 2026-12-11: reads small live values on parked cars."
   }
  ],
  "TASK": [
@@ -1287,6 +1425,18 @@
    ],
    "refines": true,
    "comment": "Live 2026-12-08: WORKS once a ped holds the weapon (given with _GIVE_WEAPON_TO_PED_BY_DESCRIPTOR): damage 30 took an NPC from 130 to 109, and a tracer shows. With no such ped about, the weapon is not loaded and nothing happens."
+  },
+  {
+   "name": "_REQUEST_STORY_RESUME",
+   "hash": "0xec53db2d723600cc",
+   "return_type": "void",
+   "params": [
+    {
+     "type": "uint32_t",
+     "name": "mode"
+    }
+   ],
+   "comment": "title+0x3C0F4D0 -> 0x2AFE990. Live 2026-12-12: with joaat('STORY000_RESUME') = 0x1DE05EB0 the title loads the story's mode again from the last save (about 15 to 20 s), as Load Game in the pause menu does; any other value is refused. Answers nothing (0) when it works. The mode's content is applied anew. Until the loading screen has come and gone there is no script world: other natives can fault (DOES_BLIP_EXIST did)."
   }
  ],
  "CLOCK": [
@@ -2146,6 +2296,19 @@
    ],
    "refines": true,
    "comment": "Live 2026-12-08: works: true while the aim trigger is held."
+  },
+  {
+   "name": "_SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER",
+   "hash": "0x370cefe995818886",
+   "return_type": "void",
+   "params": [
+    {
+     "type": "float",
+     "name": "cap"
+    }
+   ],
+   "comment": "title+0x4506C90 -> 0x3B6E490. Ceiling on ambient people density (title+0x6D31B58, 0..1, kept until set again). Checked live 2026-12-12 (0.5 then 1.0).",
+   "tested": true
   }
  ]
 }

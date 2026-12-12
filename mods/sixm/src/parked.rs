@@ -140,6 +140,16 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, ours_at: &dyn
     all.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (far, g, c) in all {
         if far > SHARE { break; }
+        // Moored boats stay each game's own: neither shared nor retired as
+        // a duplicate. A boat spot makes a new boat as soon as its boat is
+        // deleted, so a follower's retired duplicate came straight back, was
+        // shared in turn, and the leader's went the same way: kayaks and
+        // cruisers were shared ~100 times in 3 minutes, back and forth, and
+        // piled up as duplicates (2026-12-11). A boat someone drives goes
+        // with its driver like any vehicle.
+        if world::model_of(m, g).is_some_and(|model| crate::flight::floats(m, model)) {
+            continue;
+        }
         if !empty_car(m, g) || world::model_of(m, g).is_some_and(|model| puppets::on_its_way(model, c)) {
             continue;
         }
@@ -174,16 +184,150 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, ours_at: &dyn
     }
 }
 
+/// Cars of the game's own taken away for standing where a shared car is.
+static SWEPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The most taken away in one sweep.
+const SWEEP_MOST: usize = 4;
+
+/// One car per spot: of the cars of one model within a metre of each other
+/// one stays (a shared one if there is), and the others of the game's own
+/// (bound to no shared object, no script's, empty and still) go: the same
+/// car twice. Who owns a shared one does not matter. Copies released to the game when the mod went (it has no ticks
+/// left to delete them) stood beside the next session's copies: 8 to 15
+/// cars doubled after each reload (2026-12-12). Boats stay each game's own
+/// (see `scan`).
+pub fn sweep_doubles(m: &Mod) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let bound = objects::bound_vehicles();
+    // Every car, the shared ones first: of two at one spot, the first kept.
+    let mut cars: Vec<(Guid, u64, Vector3, bool)> = crate::pool::vehicles().unwrap_or_default().into_iter()
+        .filter_map(|g| Some((g, world::model_of(m, g)?, game::coords(m, g)?, bound.contains(&g)))).collect();
+    cars.sort_by_key(|c| !c.3);
+    let mut kept: Vec<(u64, Vector3)> = Vec::new();
+    let mut swept = 0u32;
+    for (g, model, at, is_bound) in cars {
+        let twice = kept.iter().any(|(md, c)| *md == model && c.distance(at) < 1.0);
+        if !twice || is_bound {
+            kept.push((model, at));
+            continue;
+        }
+        if swept as usize >= SWEEP_MOST || crate::flight::floats(m, model) || !empty_car(m, g) {
+            continue;
+        }
+        crate::npcs::delete_car(m, g);
+        swept += 1;
+    }
+    if swept > 0 {
+        let all = SWEPT.fetch_add(swept, std::sync::atomic::Ordering::Relaxed) + swept;
+        m.log(&format!("parked: {swept} cars standing in shared cars taken away ({all} in all)"));
+    }    sweep_people(m);
+}
+
+static PEOPLE_SWEPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// People the same way: a person of one of our copies' model standing in it
+/// (within half a metre), nobody's and on foot, is a copy an earlier load
+/// left behind. It is taken back and retired; the copy stays.
+fn sweep_people(m: &Mod) {
+    let player = game::player_ped(m);
+    let mut ours: Vec<(u64, Vector3)> = Vec::new();
+    let mut others: Vec<(Guid, u64, Vector3)> = Vec::new();
+    for g in crate::pool::peds().unwrap_or_default() {
+        if Some(g) == player || puppets::retired(g) {
+            continue;
+        }
+        let (Some(model), Some(at)) = (world::model_of(m, g), game::coords(m, g)) else { continue };
+        if puppets::is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g) {
+            ours.push((model, at));
+        } else {
+            others.push((g, model, at));
+        }
+    }
+    let mut swept = 0u32;
+    for (g, model, at) in others {
+        if swept as usize >= SWEEP_MOST {
+            break;
+        }
+        if !ours.iter().any(|(md, c)| *md == model && c.distance(at) < 0.5)
+            || m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(g)).is_some_and(|r| r.bool())
+            || game::in_any_vehicle(m, g) != Some(false)
+        {
+            continue;
+        }
+        m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(g).bool(true).bool(true));
+        puppets::retire(m, g);
+        swept += 1;
+    }
+    if swept > 0 {
+        let all = PEOPLE_SWEPT.fetch_add(swept, std::sync::atomic::Ordering::Relaxed) + swept;
+        m.log(&format!("parked: {swept} people standing in our copies taken away ({all} in all)"));
+    }
+}
+
+/// `mod sixm peds`: the game's people, and those shown twice (the same
+/// model within half a metre: one person twice).
+pub fn peds_report(m: &Mod) -> String {
+    let player = game::player_ped(m);
+    let (mut total, mut puppets_n, mut mission) = (0, 0, 0);
+    let mut seen: Vec<(u64, Vector3, Guid)> = Vec::new();
+    let mut pairs = Vec::new();
+    let what = |g: Guid| format!("{:08x} {}{}", g.high as u32,
+        if puppets::is_puppet(g) { "p" } else { "-" },
+        if m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(g)).is_some_and(|r| r.bool()) { " m" } else { "" });
+    for g in crate::pool::peds().unwrap_or_default() {
+        if Some(g) == player || !world::exists(m, g) {
+            continue;
+        }
+        total += 1;
+        if puppets::is_puppet(g) { puppets_n += 1; }
+        if m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(g)).is_some_and(|r| r.bool()) { mission += 1; }
+        let (Some(model), Some(at)) = (world::model_of(m, g), game::coords(m, g)) else { continue };
+        if let Some((_, _, other)) = seen.iter().find(|(md, c, _)| *md == model && c.distance(at) < 0.5) {
+            pairs.push(format!("[{} | {}]", what(*other), what(g)));
+        }
+        seen.push((model, at, g));
+    }
+    let doubled = pairs.len();
+    pairs.truncate(6);
+    format!("{total} people, {puppets_n} puppets or clones, {mission} a script's; {doubled} doubled (same model within 0.5 m){}{}\n{}",
+        if pairs.is_empty() { "" } else { ": " }, pairs.join(" "), crate::leftovers::report())
+}
+
 /// `mod sixm vehicles`: what the game's vehicles are to us.
 pub fn report(m: &Mod) -> String {
     let here = game::player_ped(m).and_then(|p| game::coords(m, p)).unwrap_or_default();
     let (mut total, mut exists, mut near, mut mission, mut moving, mut taken, mut empty) = (0, 0, 0, 0, 0, 0, 0);
+    let mut seen: Vec<(u64, larp_mod_api::Vector3, Guid)> = Vec::new();
+    let mut doubled = 0;
+    let mut pairs = Vec::new();
+    // What a car is to us: shared object id (or -), a script's (m), moving (v).
+    let what = |g: Guid| format!("{}{}{}",
+        crate::objects::object_id_for_vehicle(g).map_or("-".to_owned(), |id| id.to_string()),
+        if m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(g)).is_some_and(|r| r.bool()) { " m" } else { "" },
+        if world::speed(m, g) >= 0.3 { " v" } else { "" });
     for g in crate::pool::vehicles().unwrap_or_default() {
         total += 1;
         if !world::exists(m, g) {
             continue;
         }
         exists += 1;
+        // The same model within a metre of another: one car shown twice.
+        if let (Some(model), Some(at)) = (world::model_of(m, g), game::coords(m, g)) {
+            if let Some((_, _, other)) = seen.iter().find(|(md, c, _)| *md == model && c.distance(at) < 1.0) {
+                doubled += 1;
+                if pairs.len() < 6 {
+                    pairs.push(format!("[{} | {}]", what(*other), what(g)));
+                }
+            }
+            seen.push((model, at, g));
+        }
         if game::coords(m, g).is_some_and(|c| c.distance(here) < 150.0) {
             near += 1;
         }
@@ -197,7 +341,9 @@ pub fn report(m: &Mod) -> String {
             empty += 1;
         }
     }
-    format!("{total} vehicles, {exists} exist, {near} within 150 m; {mission} a script's, {moving} moving, {taken} with someone in, {empty} empty")
+    format!("{total} vehicles, {exists} exist, {near} within 150 m; {mission} a script's, {moving} moving, {taken} with someone in, {empty} empty; {doubled} doubled (same model within 1 m), {} taken away for doubling{}{}",
+        SWEPT.load(std::sync::atomic::Ordering::Relaxed),
+        if pairs.is_empty() { "" } else { ": " }, pairs.join(" "))
 }
 
 #[cfg(test)]

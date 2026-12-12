@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use crate::feed::{Feed, Thing};
 use crate::identity;
-use crate::proto::{Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, ResourceRef, ServerMsg, VERSION, World, read_msg, write_msg};
+use crate::proto::{Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, ResourceRef, ServerMsg, VERSION, World, read_msg, write_msg};
 use crate::{Error, tls};
 
 #[path = "character_names.rs"]
@@ -47,6 +48,10 @@ pub struct ServerOptions {
     pub event_limit: Option<Limit>,
     /// Persistent character-name registry. None preserves legacy admission.
     pub character_names: Option<std::path::PathBuf>,
+    /// Introduce games to servers that can't be reached ([`crate::meet`]).
+    pub introduce: Option<crate::meet::Introducer>,
+    /// For tests: behave as if behind a home router.
+    pub behind_router: bool,
 }
 
 /// How many messages a player may send in a burst, and how often the
@@ -85,9 +90,10 @@ pub trait Scripts: Send + Sync {
 
 /// How long an impact waits for the resources' verdict.
 pub const IMPACT_WAIT: Duration = Duration::from_millis(25);
-/// A player gets the states of entities this near (m) them, and of no others.
+/// A player gets the states of entities this near (m) them, and of no others
+/// (how often: [`crate::feed`]).
 pub const RELEVANT: f32 = 400.0;
-/// Players farther than that get a player's state this often all the same,
+/// Players farther than [`RELEVANT`] get a player's state this often all the same,
 /// so their games know where everyone is (`/tp`).
 pub const FAR_EVERY: Duration = Duration::from_secs(1);
 /// Impacts a player may send at once, and how fast more come back (30 a second).
@@ -106,7 +112,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None }
+        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false }
     }
 }
 
@@ -139,11 +145,70 @@ pub const HANDOVER_NEAR: f32 = 100.0;
 pub const TAKE_WITHIN: f32 = 15.0;
 /// How often the world is sent again, so clocks don't drift apart.
 const WORLD_EVERY: Duration = Duration::from_secs(60);
+/// Why a client that said goodbye went, for the log: the game's exit code says
+/// whether it was closed or crashed.
+fn goodbye(code: Option<u32>) -> String {
+    match code {
+        None => "said bye".to_owned(),
+        Some(0) => "closed the game".to_owned(),
+        // DXGI_ERROR_DEVICE_*: what larp ends with when the graphics card is gone.
+        Some(code @ 0x887A_0005..=0x887A_0020) => format!("the graphics card stopped ({code:08x})"),
+        Some(code) => format!("the game crashed ({code:08x})"),
+    }
+}
+
+/// Why a client went without a word. `still` is how long its game had sent
+/// no movement by the time the last thing came from its PC.
+fn lost(error: &str, still: Option<Duration>) -> String {
+    match still {
+        Some(still) if still >= Duration::from_secs(3) => format!("{error}, its game had hung {} s before", still.as_secs()),
+        _ => error.to_owned(),
+    }
+}
+
 /// How long a player who said [`ClientMsg::Away`] keeps their place: the
 /// others see them leave only if no connection with their key comes by then.
 pub const AWAY_HOLD: Duration = Duration::from_secs(15);
 
+/// What a state says besides a place and a speed: a change of it goes to
+/// everyone in range at once.
+type Said = (i16, u16, u64, u64, i8, u8, u32);
+fn said(s: &PlayerState) -> Said {
+    (s.health, s.flags, s.weapon, s.vehicle, s.seat, s.doors, s.seat_parent)
+}
+
+/// How long states and poses wait for others to the same player: each is
+/// small, and a packet of its own costs about as much again.
+const GATHER: Duration = Duration::from_millis(5);
+
+/// The way to a player for states and poses: those of a moment go out
+/// together, as many to a packet as fit. Ends with its [`Peer`].
+#[derive(Clone)]
+struct Outbox(mpsc::UnboundedSender<bytes::Bytes>);
+
+impl Outbox {
+    fn new(conn: quinn::Connection) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<bytes::Bytes>();
+        tokio::spawn(async move {
+            while let Some(first) = rx.recv().await {
+                tokio::time::sleep(GATHER).await;
+                let _ = conn.send_datagram(first);
+                while let Ok(next) = rx.try_recv() {
+                    let _ = conn.send_datagram(next);
+                }
+            }
+        });
+        Outbox(tx)
+    }
+
+    fn send(&self, datagram: bytes::Bytes) {
+        let _ = self.0.send(datagram);
+    }
+}
+
 struct Peer {
+    // A replacement inherits public membership until its own welcome is sent.
+    announced: bool,
     info: PlayerInfo,
     conn: quinn::Connection,
     tx: mpsc::UnboundedSender<ServerMsg>,
@@ -164,6 +229,9 @@ struct Peer {
     driver_at: Option<Instant>,
     /// The seat of their last admitted link ([`crate::proto::NO_SEAT`] if none).
     seat: i8,
+    /// The car their last state had them in: model, driving, seat, when.
+    /// Any car, a shared one or a player's own (see [`rides`]).
+    car: Option<(u64, bool, i8, Instant)>,
     /// And which way it faced them (degrees).
     heading: f32,
     /// The population they were last told of: leader, followers.
@@ -179,6 +247,11 @@ struct Peer {
     voice_wideband: bool,
     /// Whom they hear talking: who, when last, how far.
     voice_heard: Vec<(u32, Instant, f32)>,
+    /// What goes to them of what is near, and how often.
+    feed: Feed,
+    out: Outbox,
+    /// What their last state said besides where they were.
+    said: Option<Said>,
 }
 
 /// How far (m) a voice carries.
@@ -276,6 +349,7 @@ struct ObjectRelay {
     source: Option<(u32, usize, u32)>,
     output: u32,
     updated: Option<Instant>,
+    said: Option<Said>,
 }
 impl ObjectRelay {
     fn accept(&mut self, owner: u32, connection: usize, seq: u32) -> Option<u32> {
@@ -380,6 +454,7 @@ impl Hub {
     /// Moves player `id` to `zone`; false if they are not in.
     fn set_zone(&mut self, id: u32, zone: u32) -> bool {
         let Some(me) = self.peers.get(&id) else { return false };
+        if !me.announced { return false; }
         let modern=me.street_session.is_some();
         let (old, info, tx, look, receives_looks) = (me.zone, me.info.clone(), me.tx.clone(), me.look.clone(), me.receives_looks);
         if old == zone {
@@ -394,7 +469,7 @@ impl Hub {
         }
         for (other, p) in self.peers.iter().filter(|(other, p)| **other != id && p.zone == old) {
             let _ = p.tx.send(ServerMsg::Left { id });
-            let _ = tx.send(ServerMsg::Left { id: *other });
+            if p.announced { let _ = tx.send(ServerMsg::Left { id: *other }); }
         }
         for object in handed {
             self.tell_zone(old, id, &ServerMsg::Object { object });
@@ -413,7 +488,7 @@ impl Hub {
         }
         for (other, p) in self.peers.iter().filter(|(other, p)| **other != id && p.zone == zone) {
             let _ = p.tx.send(ServerMsg::Joined { player: info.clone() });
-            let _ = tx.send(ServerMsg::Joined { player: p.info.clone() });
+            if p.announced { let _ = tx.send(ServerMsg::Joined { player: p.info.clone() }); }
             // Receiving another outfit does not require publishing your own.
             if p.receives_looks && let Some((mine, variants)) = &look {
                 let _ = p.tx.send(ServerMsg::Look { from: id, items: mine.clone(), variants: variants.clone() });
@@ -428,21 +503,64 @@ impl Hub {
         true
     }
 
-    /// The connections of the players other than `but` in its zone and within
-    /// [`RELEVANT`] of `at` (and of those whose place isn't known yet).
-    fn near(&self, at: [f32; 3], but: u32) -> Vec<quinn::Connection> {
-        self.near_for(at, but, false, None)
+    /// Puts in order what is near each player whose order is old.
+    fn rank_feeds(&mut self, now: Instant) {
+        let stale: Vec<(u32, u32, [f32; 3])> = self.peers.iter()
+            .filter(|(_, p)| p.feed.stale(now))
+            .filter_map(|(&id, p)| Some((id, p.zone, p.pos?)))
+            .collect();
+        for (id, zone, at) in stale {
+            let near = |pos: [f32; 3]| Some(dist(pos, at)).filter(|d| *d <= RELEVANT);
+            let players = self.peers.iter()
+                .filter(|(other, p)| **other != id && p.zone == zone)
+                .filter_map(|(&other, p)| Some((other, near(p.pos?)?)))
+                .collect();
+            let objects = self.objects.values()
+                .filter(|o| o.owner != id && self.zone_of(o.owner) == zone)
+                .filter_map(|o| Some((o.id, near(o.pos)?, o.kind == ObjectKind::Ped)))
+                .collect();
+            if let Some(p) = self.peers.get_mut(&id) {
+                p.feed.rank(now, players, objects);
+            }
+        }
     }
-    fn near_for(&self, at: [f32; 3], but: u32, street: bool, vehicle: Option<u32>) -> Vec<quinn::Connection> {
-        let zone = self.zone_of(but);
+
+    /// Who gets a body pose, come now, of `thing` at `at` (player `but`, or a
+    /// ped they run).
+    fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32) -> Vec<Outbox> {
+        let (zone, now) = (self.zone_of(but), Instant::now());
+        self.rank_feeds(now);
         self.peers
-            .iter()
-            .filter(|(id, peer)| {
-                **id != but && peer.zone == zone && (!street || peer.street_session.is_some())
-                    && (peer.pos.is_none_or(|q| dist(q, at) <= RELEVANT)
-                        || subscribed_passenger(vehicle, peer.seat_parent, peer.passenger_at))
+            .iter_mut()
+            .filter(|(id, p)| **id != but && p.zone == zone)
+            .filter_map(|(_, p)| {
+                let d = p.pos.map(|q| dist(q, at));
+                p.feed.pose(thing, d, now).then(|| p.out.clone())
             })
-            .map(|(_, p)| p.conn.clone())
+            .collect()
+    }
+
+    /// Who gets a state, come now, of `thing` at `at` (player `but`, or an
+    /// object they run): the others in their zone within [`RELEVANT`] (and
+    /// those whose place isn't known yet), each as often as their feed has it.
+    /// `changed`: it says more than a new place. `everyone`: however far.
+    fn state_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, changed: bool, everyone: bool) -> Vec<Outbox> {
+        let (zone, now) = (self.zone_of(but), Instant::now());
+        self.rank_feeds(now);
+        let (street, vehicle) = match thing {
+            Thing::Object(id) => self.objects.get(&id).map_or((false, None), |o|
+                (o.street.is_some(), (o.kind == ObjectKind::Vehicle).then_some(id))),
+            Thing::Player(_) => (false, None),
+        };
+        self.peers
+            .iter_mut()
+            .filter(|(id, p)| **id != but && p.zone == zone && (!street || p.street_session.is_some()))
+            .filter_map(|(_, p)| {
+                // A car they ride in: all of it, always.
+                let riding = subscribed_passenger(vehicle, p.seat_parent, p.passenger_at);
+                let near = p.pos.is_none_or(|q| dist(q, at) <= RELEVANT);
+                (riding || everyone || (near && p.feed.state(thing, changed, now))).then(|| p.out.clone())
+            })
             .collect()
     }
 
@@ -483,21 +601,17 @@ impl Hub {
         out
     }
 
-    /// Who gets player `id`'s state: those [`Self::near`], and once in
+    /// Who gets player `id`'s state: the [`Self::state_audience`], and once in
     /// [`FAR_EVERY`] everyone in the zone.
-    fn hearing(&mut self, at: [f32; 3], id: u32) -> Vec<quinn::Connection> {
-        let all = self.peers.get_mut(&id).is_some_and(|p| {
-            let due = p.far_sent.is_none_or(|t| t.elapsed() >= FAR_EVERY);
-            if due {
-                p.far_sent = Some(Instant::now());
-            }
-            due
-        });
-        if !all {
-            return self.near(at, id);
+    fn hearing(&mut self, state: &PlayerState, id: u32) -> Vec<Outbox> {
+        let Some(p) = self.peers.get_mut(&id) else { return Vec::new() };
+        let everyone = p.far_sent.is_none_or(|t| t.elapsed() >= FAR_EVERY);
+        if everyone {
+            p.far_sent = Some(Instant::now());
         }
-        let zone = self.zone_of(id);
-        self.peers.iter().filter(|(other, p)| **other != id && p.zone == zone).map(|(_, p)| p.conn.clone()).collect()
+        let says = Some(said(state));
+        let changed = std::mem::replace(&mut p.said, says) != says;
+        self.state_audience(Thing::Player(id), state.pos, id, changed, everyone)
     }
 
     /// The player in `zone` nearest `at` other than `but`: the one with a
@@ -569,12 +683,24 @@ pub struct Server {
     pub task: tokio::task::JoinHandle<()>,
     hub: Shared,
     log: Log,
+    host: crate::meet::Host,
+    introducer: Option<crate::meet::Introducer>,
 }
 
 impl Server {
+    /// To be led to by an introducer ([`crate::meet::Host::sign_in`]).
+    pub fn host(&self) -> crate::meet::Host {
+        self.host.clone()
+    }
+
+    /// How many servers are signed in here, if this one introduces.
+    pub fn introducing(&self) -> Option<usize> {
+        self.introducer.as_ref().map(crate::meet::Introducer::hosts)
+    }
+
     /// The players in now.
     pub fn players(&self) -> Vec<PlayerInfo> {
-        hub(&self.hub).peers.values().map(|p| p.info.clone()).collect()
+        hub(&self.hub).peers.values().filter(|p| p.announced).map(|p| p.info.clone()).collect()
     }
 
     /// Player `id`'s zone.
@@ -684,7 +810,7 @@ impl Handle {
     }
 
     pub fn players(&self) -> Vec<PlayerInfo> {
-        hub(&self.hub).peers.values().map(|p| p.info.clone()).collect()
+        hub(&self.hub).peers.values().filter(|p| p.announced).map(|p| p.info.clone()).collect()
     }
 
     /// Player `id` and where their last state put them.
@@ -772,8 +898,12 @@ impl Handle {
 
 /// Starts serving on the current Tokio runtime; `log` gets a line per event.
 pub async fn start(options: ServerOptions, log: impl Fn(String) + Send + Sync + 'static) -> Result<Server, Error> {
-    let (config, fingerprint) = tls::server_config(options.cert.as_deref())?;
-    let endpoint = quinn::Endpoint::server(config, options.bind).map_err(|e| Error::Io(e.to_string()))?;
+    let (config, cert, key) = tls::server_config(options.cert.as_deref(), options.introduce.is_some())?;
+    let fingerprint = tls::fingerprint(&cert);
+    let socket = std::net::UdpSocket::bind(options.bind).and_then(|s| crate::socket::Shared::new(s, options.behind_router)).map_err(|e| Error::Io(e.to_string()))?;
+    let endpoint = socket.endpoint(Some(config)).map_err(|e| Error::Io(e.to_string()))?;
+    let host = crate::meet::Host { socket, cert: Arc::new(cert), key: Arc::new(key) };
+    let introducer = options.introduce.clone();
     let addr = endpoint.local_addr().map_err(|e| Error::Io(e.to_string()))?;
     let character_names = options.character_names.as_deref().map(Claims::open).transpose().map_err(|e| Error::Io(e.to_string()))?;
     let shared: Shared = Arc::new(Mutex::new(Hub {
@@ -801,10 +931,20 @@ pub async fn start(options: ServerOptions, log: impl Fn(String) + Send + Sync + 
         let keeper = tokio::spawn(keep(hub2.clone(), log2.clone()));
         while let Some(incoming) = endpoint.accept().await {
             let (shared, log, max) = (hub2.clone(), log2.clone(), options.max_players);
+            let introduce = options.introduce.clone();
             tokio::spawn(async move {
                 let from = incoming.remote_address();
                 match incoming.await {
                     Ok(conn) => {
+                        let meeting = conn
+                            .handshake_data()
+                            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                            .is_some_and(|h| h.protocol.as_deref() == Some(crate::meet::ALPN));
+                        if meeting && let Some(i) = introduce {
+                            // Who meets whom is no one's business: not logged.
+                            let _ = i.serve(conn).await;
+                            return;
+                        }
                         if let Err(e) = serve(conn, shared, log.clone(), max).await {
                             log(format!("{from}: {e}"));
                         }
@@ -815,7 +955,7 @@ pub async fn start(options: ServerOptions, log: impl Fn(String) + Send + Sync + 
         }
         keeper.abort();
     });
-    Ok(Server { addr, fingerprint, task, hub: shared, log })
+    Ok(Server { addr, fingerprint, task, hub: shared, log, host, introducer })
 }
 
 /// Every second: who runs each group's population; every couple of
@@ -833,13 +973,18 @@ async fn keep(shared: Shared, log: Log) {
             let mut h = hub(&shared);
             let at: Vec<(u32, [f32; 3])> = h.peers.iter().filter_map(|(id, p)| p.pos.map(|q| (*id, q))).collect();
             let before: BTreeMap<u32, Option<u32>> = h.peers.iter().map(|(id, p)| (*id, p.population.and_then(|(l, _)| l))).collect();
+            let cars: Vec<RideCar> = h.peers.iter().filter_map(|(id, p)| {
+                let (model, driving, seat, at) = p.car?;
+                (at.elapsed() < Duration::from_secs(2)).then_some((*id, p.pos?, model, driving, seat, p.seat_parent))
+            }).collect();
+            let riding = rides(&cars);
             let mut now = BTreeMap::new();
             let zones: std::collections::BTreeSet<u32> = h.peers.values().map(|p| p.zone).collect();
             // No groups: every leader None, no followers.
             let zones = if h.own_peds { Default::default() } else { zones };
             for zone in zones {
                 let there: Vec<(u32, [f32; 3])> = at.iter().copied().filter(|(id, _)| h.zone_of(*id) == zone).collect();
-                now.extend(populations(&there, &before));
+                now.extend(populations_riding(&there, &before, &riding));
             }
             let mut told = Vec::new();
             for (id, p) in h.peers.iter_mut() {
@@ -949,6 +1094,50 @@ async fn keep(shared: Shared, log: Log) {
 /// in id order the earliest first; `before` the last answer, kept while the
 /// leader stays within [`POPULATION_LEAVE`] and still leads.
 pub fn populations(at: &[(u32, [f32; 3])], before: &BTreeMap<u32, Option<u32>>) -> BTreeMap<u32, Option<u32>> {
+    populations_riding(at, before, &BTreeMap::new())
+}
+
+/// A player in a car: id, place, model, driving, seat, shared car.
+pub type RideCar = (u32, [f32; 3], u64, bool, i8, Option<u32>);
+
+/// How far (m) a passenger's place may be from their driver's: a
+/// passenger is placed by their own copy of the car, which can lag.
+pub const RIDE_REACH: f32 = 40.0;
+
+/// Who each passenger rides with: passenger -> driver. The driver of the
+/// same shared car if there is one, else the nearest player driving the
+/// same model within [`RIDE_REACH`] (a player's own car is no shared object).
+pub fn rides(cars: &[RideCar]) -> BTreeMap<u32, u32> {
+    let mut out = BTreeMap::new();
+    for &(id, pos, model, driving, seat, parent) in cars {
+        if driving || seat < 0 { continue; }
+        let drivers = cars.iter().filter(|c| c.0 != id && c.3 && c.2 == model);
+        let same_car = parent.and_then(|p| drivers.clone().find(|c| c.5 == Some(p)));
+        let nearest = drivers.filter(|c| dist(c.1, pos) <= RIDE_REACH).min_by(|a, b| dist(a.1, pos).total_cmp(&dist(b.1, pos)));
+        if let Some(d) = same_car.or(nearest) {
+            out.insert(id, d.0);
+        }
+    }
+    out
+}
+
+/// [`populations`], with passengers (`rides`: passenger -> driver) showing
+/// their driver's population: the driver drives through it first hand, so
+/// the cars a passenger sees are the ones their driver saw. A passenger who
+/// joined first used to lead, and the shared car then met traffic on the
+/// passenger's screen that its driver never had (2026-12-11).
+pub fn populations_riding(at: &[(u32, [f32; 3])], before: &BTreeMap<u32, Option<u32>>, rides: &BTreeMap<u32, u32>) -> BTreeMap<u32, Option<u32>> {
+    let here = |id: &u32| at.iter().any(|(p, _)| p == id);
+    let riding = |id: &u32| rides.get(id).is_some_and(here);
+    let mut out = populations_of(&at.iter().copied().filter(|(id, _)| !riding(id)).collect::<Vec<_>>(), before);
+    for (id, _) in at.iter().filter(|(id, _)| riding(id)) {
+        let driver = rides[id];
+        out.insert(*id, Some(out.get(&driver).copied().flatten().unwrap_or(driver)));
+    }
+    out
+}
+
+fn populations_of(at: &[(u32, [f32; 3])], before: &BTreeMap<u32, Option<u32>>) -> BTreeMap<u32, Option<u32>> {
     let mut sorted = at.to_vec();
     sorted.sort_by_key(|(id, _)| *id);
     let mut leaders: Vec<(u32, [f32; 3])> = Vec::new();
@@ -1236,7 +1425,7 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
             }
         };
         let zone = h.zones.get(&key).copied().unwrap_or(0);
-        let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
+        let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.announced && p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
         // Queue a snapshot while admission and subsequent look changes are
         // serialized by the same lock. The writer drains it after Welcome.
         let receives_looks = outfits.unwrap_or(false);
@@ -1260,7 +1449,8 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                 }
             }
         }
-        let stale = h.peers.insert(id, Peer { info: PlayerInfo { id, name: name.clone(), key: key.clone() }, conn: conn.clone(), tx, pos: None, far_sent: None, last_state_seq: None, street_session,last_enroll:0, last_share:[None;3], raw_pose:None, driver_hold:None, seat_parent: None, passenger_at: None, driver_at: None, seat: crate::proto::NO_SEAT, heading: 0.0, population: None, look: None, receives_looks, zone, voice_sent: None, voice_mode: 1, voice_wideband:false, voice_heard: Vec::new() });
+        let announced = h.peers.get(&id).is_some_and(|p| p.announced);
+        let stale = h.peers.insert(id, Peer { announced, info: PlayerInfo { id, name: name.clone(), key: key.clone() }, conn: conn.clone(), tx, pos: None, far_sent: None, last_state_seq: None, street_session,last_enroll:0, last_share:[None;3], raw_pose:None, driver_hold:None, seat_parent: None, passenger_at: None, driver_at: None, seat: crate::proto::NO_SEAT, car: None, heading: 0.0, population: None, look: None, receives_looks, zone, voice_sent: None, voice_mode: 1, voice_wideband:false, voice_heard: Vec::new(), feed: Feed::default(), out: Outbox::new(conn.clone()), said: None });
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
         let objects = h.objects.values().filter(|o| h.zone_of(o.owner) == zone && (o.street.is_none() || (street_session.is_some() && h.object_relays.contains_key(&o.id)))).cloned().collect::<Vec<_>>();
         Ok((id, name, others, h.world_now(), objects, resources, stale))
@@ -1278,9 +1468,17 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
     }
     let me = PlayerInfo { id, name, key };
     log(format!("{from}: #{id} {} ({}) in; {} players", me.name, me.short_key(), others.len() + 1));
-    write_msg(&mut send, &ServerMsg::Welcome { id, players: others, world, objects, resources,street_session }).await?;
+    if let Err(e) = write_msg(&mut send, &ServerMsg::Welcome { id, players: others, world, objects, resources,street_session }).await {
+        depart(&shared, &me, conn.stable_id(), &log);
+        return Err(e);
+    }
     {
-        let h = hub(&shared);
+        let mut h = hub(&shared);
+        let Some(peer) = h.peers.get_mut(&id).filter(|p| p.conn.stable_id() == conn.stable_id()) else {
+            conn.close(0u32.into(), b"replaced");
+            return Ok(());
+        };
+        peer.announced = true;
         h.tell_zone(h.zone_of(id), id, &ServerMsg::Joined { player: me.clone() });
     }
     let scripts = || hub(&shared).scripts.clone();
@@ -1298,9 +1496,16 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
     let mut incoming = crate::proto::reader::<ClientMsg>(recv);
     let mut allowance = Allowance::new(hub(&shared).event_limit);
     let mut impacts = Allowance::new(Some(IMPACT_LIMIT));
+    // Their big resources go one after another, each read when its turn comes.
+    let big_turn = Arc::new(tokio::sync::Semaphore::new(1));
+    let big_waiting = Arc::new(());
     let mut street_limit=Allowance::new(Some(Limit{burst:4.,every:Duration::from_millis(350)}));
     let mut vehicle_paint = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
     let mut looks = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
+    // When their game last moved, and when anything last came: the network side
+    // of a client runs on when its game hangs.
+    let mut moved: Option<Instant> = None;
+    let mut heard = Instant::now();
     let ended = loop {
         tokio::select! {
             msg = incoming.recv() => match msg.unwrap_or(Ok(None)) {
@@ -1327,6 +1532,27 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                         }
                     }
                     ClientMsg::Fetch { name } => {
+                        let size = hub(&shared).resources.get(&name).map(Bundle::size);
+                        if size.is_some_and(|s| s > crate::proto::MAX_INLINE_BUNDLE) {
+                            // A game asks for each once; the rest is not answered.
+                            if Arc::strong_count(&big_waiting) <= 32 {
+                                let (shared, conn, turn, waiting) = (shared.clone(), conn.clone(), big_turn.clone(), big_waiting.clone());
+                                tokio::spawn(async move {
+                                    let _waiting = waiting;
+                                    let Ok(_turn) = turn.acquire().await else { return };
+                                    let Some(bundle) = hub(&shared).resources.get(&name).cloned() else { return };
+                                    if let Ok(mut send) = conn.open_uni().await {
+                                        // After what is said and done.
+                                        let _ = send.set_priority(-1);
+                                        if write_msg(&mut send, &bundle).await.is_ok() {
+                                            let _ = send.finish();
+                                            let _ = send.stopped().await;
+                                        }
+                                    }
+                                });
+                            }
+                            continue;
+                        }
                         let bundle = hub(&shared).resources.get(&name).cloned();
                         match bundle {
                             Some(bundle) => {
@@ -1448,14 +1674,18 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                             h.tell_zone(h.zone_of(id), 0, &tell);
                         }
                     }
-                    ClientMsg::Bye => break "said bye".to_owned(),
+                    ClientMsg::Bye { code } => break goodbye(code),
                     ClientMsg::Away => break "away for a moment".to_owned(),
                     other => break format!("out of turn: {other:?}"),
                 },
                 Ok(None) => break "closed its stream".to_owned(),
-                Err(e) => break e.to_string(),
+                // Either reader may be the first to see the connection go: both say why the same way.
+                Err(e) => break match conn.close_reason() {
+                    Some(why) => lost(&why.to_string(), moved.map(|at| heard.saturating_duration_since(at))),
+                    None => e.to_string(),
+                },
             },
-            datagram = conn.read_datagram() => match datagram {
+            datagram = conn.read_datagram() => { if datagram.is_ok() { heard = Instant::now(); } match datagram {
                 Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
                     if let Some((_, seq, frame)) = crate::proto::decode_voice(&bytes) {
                         let others = hub(&shared).listeners(id, Instant::now());
@@ -1472,20 +1702,36 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                 Ok(bytes) if crate::proto::decode_pose(&bytes).is_some() => {
                     if let Some((_, seq, pose)) = crate::proto::decode_pose(&bytes) {
                         let out = bytes::Bytes::from(crate::proto::encode_pose(id, seq, pose));
-                        // To those who hear this player's state.
-                        let others: Vec<quinn::Connection> = {
+                        let others = {
                             let mut h = hub(&shared);
-                            let at = h.peers.get(&id).and_then(|p| p.pos);
-                            at.map(|at| h.hearing(at, id)).unwrap_or_default()
+                            let Some(at) = h.peers.get(&id).and_then(|p| p.pos) else { continue };
+                            h.pose_audience(Thing::Player(id), at, id)
                         };
-                        for c in others {
-                            let _ = c.send_datagram(out.clone());
+                        for o in others {
+                            o.send(out.clone());
+                        }
+                    }
+                }
+                Ok(bytes) if crate::proto::decode_object_pose(&bytes).is_some() => {
+                    if let Some((oid, _, _)) = crate::proto::decode_object_pose(&bytes) {
+                        let others = {
+                            let mut h = hub(&shared);
+                            if !h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == conn.stable_id()) {
+                                continue;
+                            }
+                            let Some(at) = h.objects.get(&oid).filter(|o| o.kind == ObjectKind::Ped && o.owner == id).map(|o| o.pos)
+                                else { continue };
+                            h.pose_audience(Thing::Object(oid), at, id)
+                        };
+                        for o in others {
+                            o.send(bytes.clone());
                         }
                     }
                 }
                 Ok(bytes) => match Datagram::decode(&bytes) {
                     Some(Datagram::Echo { .. }) => { let _ = conn.send_datagram(bytes); }
                     Some(Datagram::State { mut state, .. }) => {
+                        moved = Some(Instant::now());
                         let others = {
                             let mut h=hub(&shared);
                             let Some(peer)=h.peers.get(&id) else { continue };
@@ -1537,13 +1783,15 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                                 peer.driver_hold=None;
                             } // An unresolved link is not proof the previous driver exited.
                             peer.passenger_at=(admitted.is_some() && state.seat>=0).then(Instant::now);
+                            peer.car=(state.vehicle!=0 && state.flags & crate::proto::flags::IN_VEHICLE!=0)
+                                .then(|| (state.vehicle, state.seat==-1 && state.flags & driving==driving, state.seat, Instant::now()));
                             peer.pos=Some(state.pos);
                             peer.heading=state.heading;
-                            h.hearing(state.pos,id)
+                            h.hearing(&state,id)
                         };
                         let out:bytes::Bytes=Datagram::State{from:id,state}.encode().into();
-                        for c in others {
-                            let _=c.send_datagram(out.clone());
+                        for o in others {
+                            o.send(out.clone());
                         }
                     }
                     Some(Datagram::Object { id: oid, mut state }) => {
@@ -1571,7 +1819,6 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                                 o.pos = state.pos;
                                 o.heading = state.heading;
                                 let street=o.street.is_some();
-                                let vehicle=(o.kind == ObjectKind::Vehicle).then_some(oid);
                                 if o.kind == ObjectKind::Ped {
                                     use crate::proto::flags::{DRIVER, IN_VEHICLE};
                                     let driving = state.vehicle != 0 && state.seat == -1
@@ -1581,18 +1828,21 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                                     *n = n.saturating_add(1);
                                 }
                                 if street && first {h.tell_zone(h.zone_of(id),id,&ServerMsg::Object{object:h.objects[&oid].clone()});}
-                                Some(h.near_for(state.pos, id, street, vehicle))
+                                let says = Some(said(&state));
+                                let changed = h.object_relays.get_mut(&oid)
+                                    .is_some_and(|r| std::mem::replace(&mut r.said, says) != says);
+                                Some(h.state_audience(Thing::Object(oid), state.pos, id, changed, false))
                             } else { None }
                         };
                         if let Some(others) = relay {
                             let out: bytes::Bytes = Datagram::Object { id: oid, state }.encode().into();
-                            for c in others { let _ = c.send_datagram(out.clone()); }
+                            for o in others { o.send(out.clone()); }
                         }
                     }
                     None => {}
                 },
-                Err(e) => break e.to_string(),
-            },
+                Err(e) => break lost(&e.to_string(), moved.map(|at| heard.saturating_duration_since(at))),
+            } },
         }
     };
     // Away for a moment: hold the place until the same key comes back.
@@ -1604,49 +1854,52 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    // Taken over by the same player's new connection: the id, its objects
-    // and the others' view of it carry on there.
-    let taken_over = hub(&shared).peers.get(&id).is_some_and(|p| p.conn.stable_id() != conn.stable_id());
-    if taken_over {
-        log(format!("#{id} {} old connection out: {ended}", me.name));
-        conn.close(0u32.into(), b"bye");
-        return Ok(());
-    }
-    // Gone: its objects go to whoever is nearest each, or away if no one is left.
-    let (zone, handed, removed) = {
-        let mut h = hub(&shared);
-        let zone = h.zone_of(id);
-        h.peers.remove(&id);
-        let (handed, removed) = h.give_up(id, zone);
-        (zone, handed, removed)
-    };
-    {
-        let h = hub(&shared);
-        h.tell_zone(zone, id, &ServerMsg::Left { id });
-        for o in handed {
-            log(format!("object {} handed to #{} (#{id} left)", o.id, o.owner));
-            h.tell_zone(zone, 0, &ServerMsg::Object { object: o });
-        }
-        // Removed ones too: before, the others never heard of those.
-        for &object in &removed {
-            h.tell_zone(zone, 0, &ServerMsg::Removed { object });
-        }
-    }
-    // After the hand-overs: a script removing one now stays the last word.
-    if let Some(s) = scripts() {
-        s.left(&me);
-    }
-    for oid in removed {
-        log(format!("object {oid} removed (no one left)"));
-    }
-    log(format!("#{id} {} out: {ended}", me.name));
+    // Taken over by the same player's new connection: they are still in.
+    let old = if depart(&shared, &me, conn.stable_id(), &log) { "" } else { "old connection " };
+    log(format!("#{id} {} {old}out: {ended}", me.name));
     conn.close(0u32.into(), b"bye");
     Ok(())
+}
+
+// Check the connection and remove its slot in the same critical section.
+fn take_if_current<T>(peers: &mut BTreeMap<u32,T>, id: u32, current: impl FnOnce(&T) -> bool) -> Option<T> {
+    if peers.get(&id).is_some_and(current) { peers.remove(&id) } else { None }
+}
+
+/// Takes a player out, with what was theirs: false if `connection` is not
+/// theirs any more.
+fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> bool {
+    let id = me.id;
+    let (handed, removed, scripts) = {
+        let mut h = hub(shared);
+        let Some(peer) = take_if_current(&mut h.peers, id, |p| p.conn.stable_id() == connection) else { return false };
+        let zone = peer.zone;
+        let (handed, removed) = h.give_up(id, zone);
+        if peer.announced { h.tell_zone(zone, id, &ServerMsg::Left { id }); }
+        for o in &handed { h.tell_zone(zone, 0, &ServerMsg::Object { object: o.clone() }); }
+        for &object in &removed { h.tell_zone(zone, 0, &ServerMsg::Removed { object }); }
+        let scripts = if peer.announced { h.scripts.clone() } else { None };
+        (handed, removed, scripts)
+    };
+    // External callbacks and logs must not run with the hub locked.
+    if let Some(s) = scripts { s.left(me); }
+    for o in handed { log(format!("object {} handed to #{} (#{id} left)", o.id, o.owner)); }
+    for oid in removed { log(format!("object {oid} removed (no one left)")); }
+    true
 }
 
 #[cfg(test)]
 mod object_window_tests {
     use super::*;
+
+    #[test]
+    fn departure_can_only_take_its_own_connection_once() {
+        let mut peers = BTreeMap::from([(8, 13usize)]);
+        assert_eq!(take_if_current(&mut peers, 8, |c| *c == 7), None);
+        assert_eq!(peers.get(&8), Some(&13));
+        assert_eq!(take_if_current(&mut peers, 8, |c| *c == 13), Some(13));
+        assert_eq!(take_if_current(&mut peers, 8, |_| true), None);
+    }
 
     #[test]
     fn outcomes_are_exclusive_and_interval_rotation_is_destructive() {

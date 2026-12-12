@@ -27,6 +27,8 @@ function guide(open) {
   if(open) shell.push('guide');
   else shell.back();
   render();
+  // The page scrolls, not the guide: start each screen at its top.
+  $('app').scrollTop=0;
 }
 function back() {
   if(shell.current()==='guide'){guide(false);return;}
@@ -56,7 +58,7 @@ function renderSelection() {
   txt('population',s ? s.players+' / '+s.capacity+' players listed' : '');
   $('fill').style.width=(s&&s.capacity>0?Math.min(100,100*s.players/s.capacity):0)+'%';
   const tags=$('tags');tags.replaceChildren();for(const tag of s?.tags||[]){const t=document.createElement('span');t.textContent=tag;tags.append(t);}
-  const switchNeeded = s && s.mode !== 'other' && s.mode!==m.mode;
+  const switchNeeded = !!(s && m.switches?.[s.mode]);
   const showSwitch=switchNeeded && m.confirm===s.id;
   hide('switchMode', !showSwitch);
   hide('switchHint', !switchNeeded);
@@ -97,6 +99,7 @@ function render() {
   txt('emptyCopy',m.reading?'The server list will appear here.':m.error&&!m.servers.length?'Refresh to try again.':m.servers.length?'Try another mode or clear your search.':'Try refreshing in a moment.');
   renderSelection();
   txt('modeNow',modeName(m.mode));
+  document.querySelectorAll('[data-talk-key]').forEach(el=>{el.textContent=m.talkKey||'Unbound';});
   txt('status',m.note || (m.error?'Couldn’t refresh the directory. Showing the last list.':m.reading?'Refreshing directory…':ui.visible.length+' of '+(m.total ?? m.servers.length)+' servers'));
   const welcome=!!m.setup;
   shell.setBase(welcome?'welcome':'directory');
@@ -199,7 +202,7 @@ window.SixMPad?.bind($('app'),{
     if(!ui.model||shell.current()==='rebinds')return true;if(control==='back')return false;
     if(control==='tertiary'){guide(shell.current()!=='guide');return true;}
     if(shell.current()==='guide'){
-      if(control==='up'||control==='down')$('guide').scrollBy(0,control==='down'?78:-78);
+      if(control==='up'||control==='down')$('app').scrollBy(0,control==='down'?78:-78);
       else if(control==='accept')guide(false);
       return true;
     }

@@ -5,6 +5,9 @@ drive and fight together. Each server's game is made of **resources**,
 Luau scripts the server sends its players (chat is one), so anyone can host
 a server and make their own game modes.
 
+**Community:** join us on Fluxer at **https://fluxer.gg/z3CLmZFE** for help, bug reports,
+servers to play on and news of new builds.
+
 | | |
 |---|---|
 | `mods/sixm` | the mod, `sixm.dll`, loaded by larp |
@@ -47,6 +50,15 @@ turns this off.
 
 sixm needs larp to run; larp isn't part of this repository.
 
+## What the server hears when a game ends
+
+When the game ends, the client tells the server it was in: either that the game was closed, or the
+number Windows calls its exit code when it crashed. If there was no time to say so, the next join
+says whether the last session was closed, crashed, was ended from outside or lost its connection,
+and how many minutes ago it began. These are words and numbers from a fixed list: no names, places,
+files or log text. `mod sixm reports off` keeps crashes and the last session to yourself; closing
+the game is still an ordinary goodbye.
+
 ## Optional fatal crash metadata
 
 Fatal reporting is off by default. While connected to the server you want to report to, enter
@@ -87,7 +99,9 @@ damage, shoves and cars ramming cars, loose objects, explosions and fires.
 
 ## Host a server
 
-Unzip `sixm-server-p<N>.zip`, look over `server.toml`, run `start.bat`.
+Unzip `sixm-server-p<N>.zip`, run `start.bat` and say who may join: home,
+friends or everyone. You need no tunnel and no router settings: games are led
+to your server and connect to it directly.
 [`apps/sixm-server/HOSTING.md`](apps/sixm-server/HOSTING.md) covers ports,
 tunnels, the server list and admins.
 
@@ -115,7 +129,8 @@ systemd unit are in the repository). The mod is Windows only.
 
 GPL-3.0-or-later (`LICENSE`). The natives list in
 `crates/larp-mod-api/natives` comes from the community GTAVI-Native-Database
-(MIT, its licence beside it).
+(MIT, its licence beside it). Pages can use jQuery
+3.6.0 (`crates/sixm-nui-host/src/jquery-3.6.0.min.js`, MIT, its notice in the file).
 
 ## Launcher development
 
