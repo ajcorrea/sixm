@@ -2,7 +2,7 @@
 //! release for a newer `sixm.dll` signed with the release key. It is put over
 //! the one in the mods' folder (which is loaded from a copy), and larp loads
 //! it as it does any changed mod. Every automatic install waits while connected.
-//! F8: `update check` checks without applying during play; `update now` explicitly
+//! F9: `update check` checks without applying during play; `update now` explicitly
 //! requests a check and applies the verified result. `LARP_SIXM_UPDATE_EVERY` overrides
 //! the normal 45?75 second interval; errors and rate limits lengthen it.
 //! `no-update.txt` in the mod's data folder turns it off.
@@ -18,7 +18,7 @@ use larp_net::update::{Checked, FROM, Failure, Validator, check};
 mod policy;
 
 /// This build. Raised for every release: only a higher one replaces it.
-pub const BUILD: u32 = 81;
+pub const BUILD: u32 = 82;
 /// The release key's public half.
 const KEY: &str = "e0cdc14f8cec962a68d226bc7842fc64568f0819dd6bd4929b865b270412ee73";
 
@@ -161,7 +161,7 @@ pub fn tick(m: &Mod, playing: bool) {
                 (
                     s.waiting.as_ref().map_or_else(
                         || format!("no newer build advertised (running {BUILD})"),
-                        |(b, _)| format!("build {b} ready; F8: update now to load it"),
+                        |(b, _)| format!("build {b} ready; F9: update now to load it"),
                     ),
                     new || manual,
                 )
@@ -193,7 +193,7 @@ pub fn tick(m: &Mod, playing: bool) {
             m.log(&format!("update: {note}"));
         }
         if notify {
-            m.notify(&note, 8000);
+            crate::ui::notify(&m, &note, 8000);
         }
         if apply {
             install_waiting(m);
@@ -254,14 +254,14 @@ fn install_waiting(m: &Mod) {
         Ok(()) => {
             state().install_failed=false;
             say(m, format!("build {build} written to disk; waiting for the game to reload it"));
-            m.notify(&format!("SixM build {build} installed; reloading"), 6000);
+            crate::ui::notify(&m, &format!("SixM build {build} installed; reloading"), 6000);
         }
         Err(e) => {
             let mut s=state();
             s.waiting=Some((build,dll));
             s.install_failed=true;
             drop(s);
-            say(m, format!("build {build} still staged; could not replace files: {e}. F8: update now to retry"));
+            say(m, format!("build {build} still staged; could not replace files: {e}. F9: update now to retry"));
         }
     }
 }
@@ -308,7 +308,24 @@ fn install(dll: &[u8]) -> Result<(), String> {
     let new = file.with_extension("dll.new");
     std::fs::write(&new, dll).map_err(|e| e.to_string())?;
     let _ = std::fs::copy(&file, file.with_extension("dll.previous"));
-    std::fs::rename(&new, &file).map_err(|e| e.to_string())
+    if std::fs::rename(&new, &file).is_ok() {
+        return Ok(());
+    }
+    // Some runners load sixm.dll from the mods folder itself, and Windows
+    // replaces no DLL in use: the new one was left as `sixm.dll.new`, to be
+    // renamed by hand. One in use can be renamed, so it makes way.
+    make_way(&new, &file).map_err(|e| e.to_string())
+}
+
+/// Puts `new` in `file`'s place with `file` moved aside, or leaves both.
+fn make_way(new: &std::path::Path, file: &std::path::Path) -> std::io::Result<()> {
+    let aside = file.with_extension("dll.old");
+    let _ = std::fs::remove_file(&aside);
+    let aside = if aside.exists() { file.with_extension(format!("dll.old{}", std::process::id())) } else { aside };
+    std::fs::rename(file, &aside)?;
+    std::fs::rename(new, file).inspect_err(|_| {
+        let _ = std::fs::rename(&aside, file);
+    })
 }
 
 /// Query status, check only, or explicitly request check and apply.
@@ -317,5 +334,34 @@ pub fn command(m: &Mod, arg: Option<&str>) -> String {
         Some("now") => manual(m, true),
         Some("check") => manual(m, false),
         _ => format!("sixm build {BUILD}: {}", state().said),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod install_tests {
+    use super::make_way;
+
+    #[test]
+    fn a_dll_in_use_makes_way_for_the_new_one() {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        let dir = std::env::temp_dir().join(format!("sixm-way-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, new) = (dir.join("sixm.dll"), dir.join("sixm.dll.new"));
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/version.dll");
+        std::fs::copy(system, &file).unwrap();
+        let wide: Vec<u16> = file.to_string_lossy().encode_utf16().chain([0]).collect();
+        // SAFETY: a system library, copied; it stays loaded to the test's end.
+        assert!(!unsafe { LoadLibraryW(wide.as_ptr()) }.is_null());
+        for text in ["new", "newer"] {
+            std::fs::write(&new, text).unwrap();
+            if std::fs::rename(&new, &file).is_err() {
+                make_way(&new, &file).unwrap();
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), text.as_bytes());
+            assert!(!new.exists());
+        }
+        // With nothing to put there the old one stays.
+        assert!(make_way(&new, &file).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"newer");
     }
 }

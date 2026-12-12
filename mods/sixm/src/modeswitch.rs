@@ -1,9 +1,7 @@
-//! Free roam to story mode and back while the game runs. The mode belongs to
-//! `larp_freemode`: it reads it when it loads, and larp loads a mod again when
-//! its file is written. So a switch leaves the server, writes the mode and the
-//! free-roam mod's file (ours, so it knows both modes), and has the title
-//! load the last save again, as its pause menu does. The title applies the
-//! mode's content anew at each load.
+//! Free roam to story mode and back while the game runs. A switch leaves the
+//! server, has the mode taken up ([`story::choose`]: by the free-roam mod or
+//! by sixm itself), and has the title load the last save again, as its pause
+//! menu does. The title applies the mode's content anew at each load.
 //!
 //! Between the request and the new world there is nothing to ask about: the
 //! title faulted on `DOES_BLIP_EXIST` there (2026-12-12), and larp then keeps
@@ -78,11 +76,10 @@ pub fn begin(m: &Mod, story: bool, then: Option<Listed>) -> Result<String, Strin
     if busy() {
         return Err("already switching".into());
     }
-    story::can_switch()?;
     net::leave_for_good(m);
     *switch() = Some(Switch { story, step: Step::Leaving, since: Instant::now(), then });
     m.log(&format!("mode: switching to {}", called(story)));
-    m.notify(&format!("sixm: switching to {}; the game loads your last save", called(story)), 8000);
+    crate::ui::notify(&m, &format!("sixm: switching to {}; the game loads your last save", called(story)), 8000);
     Ok(format!("switching to {}: the game loads your last save", called(story)))
 }
 
@@ -128,7 +125,10 @@ pub fn tick(m: &Mod) -> bool {
             "the game did not take the request".into()
         }
         Step::Choosing if waited < CHOOSE_MOST => return false,
-        Step::Choosing => "the free-roam mod was not loaded again".into(),
+        Step::Choosing => match story::take_over(m, story) {
+            Ok(()) => return false,
+            Err(e) => e,
+        },
         Step::Loading { .. } => {
             let up = m.call(n::GET_IS_LOADING_SCREEN_ACTIVE, &Args::new()).is_some_and(|r| r.bool());
             let world_up = !up && world::screen_faded_in(m) && game::player_ped(m).is_some();
@@ -140,7 +140,7 @@ pub fn tick(m: &Mod) -> bool {
                     drop(guard);
                     m.log(&format!("mode: in {} after {} s{}", called(story), waited.as_secs(),
                         if done == Next::TooLong { " (the loading screen is still up)" } else { "" }));
-                    m.notify(&format!("sixm: you are in {}", called(story)), 5000);
+                    crate::ui::notify(&m, &format!("sixm: you are in {}", called(story)), 5000);
                     if let Some(server) = then {
                         menu::resume(m, &server);
                     }
@@ -154,7 +154,7 @@ pub fn tick(m: &Mod) -> bool {
     story::read_again();
     m.log(&format!("mode: not switched to {}: {failed}", called(story)));
     // The choice is written down by now, so a restart has it.
-    m.notify(&format!("sixm: couldn't switch here. Restart the game to play {}.", called(story)), 10_000);
+    crate::ui::notify(&m, &format!("sixm: couldn't switch here. Restart the game to play {}.", called(story)), 10_000);
     false
 }
 

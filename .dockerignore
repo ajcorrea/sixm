@@ -1,4 +1,11 @@
 target
+target-*
 dist
 .git
-apps/sixm-list/node_modules
+**/node_modules
+# A running server's own files (settings, admins, key, certificate) stay out of every image.
+apps/sixm-server/docker/data
+**/*.key
+**/*.pem
+**/*.cert
+**/.env*

@@ -59,6 +59,14 @@ and how many minutes ago it began. These are words and numbers from a fixed list
 files or log text. `mod sixm reports off` keeps crashes and the last session to yourself; closing
 the game is still an ordinary goodbye.
 
+After a crash, the next server you join also hears where in the code it was: the exception's number,
+which module it was in (the game, larp, sixm, the graphics driver, or "other") and how far into that
+module, and the same for up to 16 calls that led there. If the game was reading or writing next to
+address zero, that small number too, and whether sixm was at work at the time. These are places in
+code, the same on every PC. No names, files, memory contents or real addresses, and nothing about
+you. It is kept in `crash-place.txt` next to sixm's settings until it is sent.
+`mod sixm reports off` stops it and empties that file.
+
 ## Optional fatal crash metadata
 
 Fatal reporting is off by default. While connected to the server you want to report to, enter
@@ -105,11 +113,13 @@ to your server and connect to it directly.
 [`apps/sixm-server/HOSTING.md`](apps/sixm-server/HOSTING.md) covers ports,
 tunnels, the server list and admins.
 
-## Make resources
+## Make mods
 
-[`apps/sixm-server/resources/README.md`](apps/sixm-server/resources/README.md)
-describes every function scripts have, on the server and in the game. Start
-from a copy of `resources/chat`.
+Start with the [modding guide](docs/modding/README.md): your first resource,
+[porting a FiveM script](docs/modding/fivem.md), and
+[native mods](docs/modding/native-mods.md) that call the game's own functions.
+Every function scripts have is in the
+[script reference](apps/sixm-server/resources/README.md).
 
 ## Build
 
@@ -131,6 +141,17 @@ GPL-3.0-or-later (`LICENSE`). The natives list in
 `crates/larp-mod-api/natives` comes from the community GTAVI-Native-Database
 (MIT, its licence beside it). Pages can use jQuery
 3.6.0 (`crates/sixm-nui-host/src/jquery-3.6.0.min.js`, MIT, its notice in the file).
+Some of sixm is ported from GotTwoApples
+(https://github.com/TideOPL/GotTwoApples) by TideOPL (GPL-3.0-or-later),
+among it the Docker files, the server list's limits, how the interface finds
+the presents and the command queue of a game already running and the
+brightness it draws at on HDR back buffers (`crates/sixm-egui`), and keeping
+key messages from the game's window procedure while sixm holds the input
+(`mods/sixm/src/game_input.rs`). Such code names its source in its file's
+header; for the Docker files, the Dockerfile's.
+The interface drawn into the game's frames (`crates/sixm-egui`) uses egui
+(MIT or Apache-2.0) with its bundled fonts (their licences are in the egui
+crate).
 
 ## Launcher development
 

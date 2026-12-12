@@ -5,7 +5,6 @@
 | 39A0971BF78270B4 | _CLEAR_PED_LAST_WEAPON_DAMAGE | void _CLEAR_PED_LAST_WEAPON_DAMAGE(Entity p0) | db | title+0x4a7fbd0 |
 | 99C31C733F25BFC5 |  | slots `v` -> `-` |  | title+0x4a7fc40 |
 | C4AD19D8F7614287 |  | slots `-` -> `-` |  | title+0x4a7fca0 |
-| D7D7C7A6864E6652 |  | slots `v` -> `-` |  | title+0x4a7fce0 |
 | D7BA8774BEA96B8F |  | slots `v` -> `-` |  | title+0x4a7fd40 |
 | 4DE55F6043573D55 |  | slots `v i` -> `-` |  | title+0x4a7fda0 |
 | 45E4187C92A06196 |  | slots `i` -> `-` |  | title+0x4a7fe00 |
@@ -173,7 +172,6 @@
 | BB479BFA6AEB504A |  | slots `i` -> `-` |  | title+0x4a8ce40 |
 | 5A75DDC1186C4668 |  | slots `v f` -> `-` |  | title+0x4a8ce90 |
 | 0DFE70EE03F21411 |  | slots `i` -> `-` |  | title+0x4a8cef0 |
-| BAF45734DD937C4E |  | slots `v i` -> `-` |  | title+0x4a8cf40 |
 | B556764C21EF8306 |  | slots `v` -> `-` |  | title+0x4a8cfa0 |
 | A8BD90BA1AD47A73 |  | slots `v` -> `-` |  | title+0x4a8d000 |
 | 8FED2AE3D1F94C3E |  | slots `i` -> `-` |  | title+0x4a8d060 |

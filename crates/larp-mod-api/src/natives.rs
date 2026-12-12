@@ -719,7 +719,12 @@ pub mod entity {
     pub const SET_ENTITY_COLLISION: u64 = 0xf6bac47309907df6;
     /// `void SET_ENTITY_COMPLETELY_DISABLE_COLLISION(Entity p0, bool p1, bool p2)`
     pub const SET_ENTITY_COMPLETELY_DISABLE_COLLISION: u64 = 0xb7ec78a51fa7f137;
-    /// `void SET_ENTITY_COORDS_NO_OFFSET(Entity p0, Vector3 p1, bool p2, bool p3, int p4, float p5)`
+    /// `void SET_ENTITY_COORDS_NO_OFFSET(Entity entity, Vector3 coords, bool keepTasks, bool p3, int p4, float p5)`
+    ///
+    /// title+0x3C136D0. Moves entity without ground-height offset; argument 3 (keepTasks, p2) keeps active
+    /// tasks when true.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x53e25c7adc65ccae;
     /// `void SET_ENTITY_COORDS(Entity p0, Vector3 p1, bool p2, bool p3, int p4, int p5, float p6)`
     pub const SET_ENTITY_COORDS: u64 = 0xf9f5fd94f97bc258;
@@ -829,7 +834,13 @@ pub mod entity {
     pub const _SET_CARRIABLE_PICKUP_LIGHT: u64 = 0x2142081b5b71b7fe;
     /// `void _SET_ENTITY_CARRYING_FLAG(Entity p0, Any p1, bool p2)`
     pub const _SET_ENTITY_CARRYING_FLAG: u64 = 0x30b8eea2e700ceef;
-    /// `void _SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET(Entity p0, Vector3 p1, float p2, bool p3, int p4, float p5)`
+    /// `void _SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET(Entity entity, Vector3 coords, float heading, bool keepTasks, int p4, float p5)`
+    ///
+    /// title+0x3C135B0. Moves entity and sets heading without ground-height offset. Heading (p2) is in
+    /// radians (like SET_ENTITY_HEADING; world::set_coords_heading_no_offset converts from degrees);
+    /// keepTasks (p3) keeps active tasks when true.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const _SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET: u64 = 0xa3df0fc3f6e71ca9;
     /// `void _SET_ENTITY_COORDS_AND_HEADING(Entity p0, Vector3 p1, float p2, bool p3, int p4, float p5)`
     pub const _SET_ENTITY_COORDS_AND_HEADING: u64 = 0x41ed1695dfc41002;
@@ -3367,7 +3378,12 @@ pub mod task {
     pub const TASK_CLEAR_LOOK_AT: u64 = 0x4e646976f07fb0e2;
     /// `void TASK_CLIMB_LADDER(Entity p0, float p1, bool p2, bool p3, float p4, bool p5, Entity p6)`
     pub const TASK_CLIMB_LADDER: u64 = 0xd7a5c7eb49367806;
-    /// `void TASK_CLIMB(Entity p0, Any p1)`
+    /// `void TASK_CLIMB(Ped ped, bool p1)`
+    ///
+    /// title+0x44C4720. TASK_CLIMB(ped, true) starts a climb or vault (CTaskJump climb flag); the community
+    /// catalogue lists p1 as Any.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const TASK_CLIMB: u64 = 0xbcaeed0e7626033d;
     /// `void TASK_COMBAT_ANIMAL_CHARGE_PED(Entity p0, Entity p1, Any p2, Any p3)`
     pub const TASK_COMBAT_ANIMAL_CHARGE_PED: u64 = 0x30660c9711c55beb;
@@ -3468,8 +3484,8 @@ pub mod task {
     /// `void TASK_JUMP(Ped ped)`
     ///
     /// title+0x44C6EF0. The ped alone (no unused bools as in other games). IS_PED_JUMPING is true right
-    /// after. A go-to task given in the next second cuts the jump short: sixm's puppets wait 1.1 s
-    /// (puppets.rs JUMP_HOLD).
+    /// after. A go-to task given while airborne cuts the jump short: sixm's puppets hold normal steering in
+    /// takeoff::AirTracker until landing (or the 1.8 s air timeout).
     pub const TASK_JUMP: u64 = 0xfb1f984ef51bf79e;
     /// `void TASK_KNOCKED_OUT(Entity p0, int p1, bool p2)`
     pub const TASK_KNOCKED_OUT: u64 = 0xf5b6a5d706fbd80f;
@@ -4117,6 +4133,58 @@ pub mod vehicle {
     /// = no new ambient cars; 1 = the game's own. Checked live 2026-12-12 (both floats took 0.5, then 1.0).
     /// Found by GotTwoApples' traffic notes.
     pub const _SET_VEHICLE_DENSITY_MULTIPLIER_CAP: u64 = 0x5500241fdeffe663;
+    /// `void CLEAR_VEHICLE_EXCLUSIVE_DRIVERS(Vehicle vehicle)`
+    ///
+    /// title+0x4A7FCE0 -> 0x4ABB750 -> CVehicleSeatManager::ClearExclusiveDrivers (0x4119BC0). Clears both
+    /// exclusive-driver slots at [seat_mgr + 0xF30] so normal driver entry works again. Identified from
+    /// GotTwoApples passenger-models research.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const CLEAR_VEHICLE_EXCLUSIVE_DRIVERS: u64 = 0xd7d7c7a6864e6652;
+    /// `void _APPLY_VEHICLE_PRESET_BY_HASH(Vehicle vehicle, uint32_t preset)`
+    ///
+    /// title+0x4A7E950 -> worker +0x4ABD8E0 (IDA on 1.0.2.1). Reads a vehicle guid and a 32-bit preset
+    /// hash, then sets the mod component's kit (+0x2E0) and preset (+0x2E4), removes the items the preset
+    /// lacks and fits its items. sixm does not call it: no catalog check for a preset hash is known yet, so
+    /// remote looks never drive it.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _APPLY_VEHICLE_PRESET_BY_HASH: u64 = 0x6641a3e95c5a9bcf;
+    /// `void _ADD_MOD_ITEM_TO_VEHICLE(Vehicle vehicle, uint32_t item)`
+    ///
+    /// title+0x4A7E390 -> worker +0x4ABE000. Reads a vehicle guid and a fitted item key and queues the item
+    /// on the vehicle's mod component, in place of the item in its slot. Returns nothing: only a read of
+    /// the fitted items shows whether it took. Live 1.0.2.1 (docs/vehicle-paint-sync.md): one paint item on
+    /// a stopped, empty car with a matching kit read back changed. sixm checks each item's slot in the
+    /// local catalog first and writes only to stopped, empty cars.
+    pub const _ADD_MOD_ITEM_TO_VEHICLE: u64 = 0xf8d9720ab9633c40;
+    /// `void _REMOVE_MOD_ITEM_FROM_VEHICLE(Vehicle vehicle, uint32_t item)`
+    ///
+    /// title+0x4A8CF40 -> worker +0x4AA5360 (IDA on 1.0.2.1). Reads a vehicle guid and a fitted item key
+    /// and takes the item off the mod component. Returns nothing. sixm does not call it yet.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _REMOVE_MOD_ITEM_FROM_VEHICLE: u64 = 0xbaf45734dd937c4e;
+    /// `bool IS_VEHICLE_SIREN_ON(Vehicle vehicle)`
+    ///
+    /// title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's siren is on.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const IS_VEHICLE_SIREN_ON: u64 = 0x2bd8340a7e0612f6;
+    /// `void SET_VEHICLE_SIREN(Vehicle vehicle, bool toggle)`
+    ///
+    /// title+0x4A94660 -> worker +0x4A9C510 (IDA on 1.0.2.1). Turns the vehicle's siren on or off.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const SET_VEHICLE_SIREN: u64 = 0xbf8db1700ae93dc1;
+    /// `void _SET_EMERGENCY_VEHICLE_SIREN_STATE(Vehicle vehicle, int state, int p2, int p3)`
+    ///
+    /// title+0x4A8F360 -> worker +0x4AA26A0 (IDA on 1.0.2.1). Sets the emergency light and siren pattern,
+    /// state 0 (off) to 5. GotTwoApples calls the worker with (state, 0, 0); a lightbar fitted after the
+    /// state was set can reset it.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_EMERGENCY_VEHICLE_SIREN_STATE: u64 = 0x23e82748bcee97b8;
 }
 
 /// The `VOLUME` namespace.
@@ -4435,6 +4503,7 @@ pub use ped::CLEAR_RAGDOLL_BLOCKING_FLAGS;
 pub use interior::CLEAR_ROOM_FOR_ENTITY;
 pub use task::CLEAR_SEQUENCE_TASK;
 pub use graphics::CLEAR_TIMECYCLE_MODIFIER;
+pub use vehicle::CLEAR_VEHICLE_EXCLUSIVE_DRIVERS;
 pub use misc::CLEAR_WEATHER_TYPE_PERSIST;
 pub use ped::CLONE_PED;
 pub use task::CLOSE_SEQUENCE_TASK;
@@ -4986,6 +5055,7 @@ pub use vehicle::IS_VEHICLE_MODEL;
 pub use path::IS_VEHICLE_NODE_ID_VALID;
 pub use vehicle::IS_VEHICLE_ON_ALL_WHEELS;
 pub use vehicle::IS_VEHICLE_SEAT_FREE;
+pub use vehicle::IS_VEHICLE_SIREN_ON;
 pub use vehicle::IS_VEHICLE_STOPPED;
 pub use vehicle::IS_VEHICLE_STUCK_TIMER_UP;
 pub use vehicle::IS_VEHICLE_WINDOW_INTACT;
@@ -5408,6 +5478,7 @@ pub use vehicle::SET_VEHICLE_ON_GROUND_PROPERLY;
 pub use vehicle::SET_VEHICLE_PETROL_TANK_HEALTH;
 pub use vehicle::SET_VEHICLE_PROVIDES_COVER;
 pub use vehicle::SET_VEHICLE_SHOOT_AT_TARGET;
+pub use vehicle::SET_VEHICLE_SIREN;
 pub use vehicle::SET_VEHICLE_STAYS_FROZEN_WHEN_CLEANED_UP;
 pub use vehicle::SET_VEHICLE_STEER_BIAS;
 pub use vehicle::SET_VEHICLE_STOP_INSTANTLY_WHEN_PLAYER_INACTIVE;
@@ -5638,6 +5709,7 @@ pub use graphics::_ADD_ENTITY_TO_ENTITY_MASK_WITH_INTENSITY;
 pub use entity::_ADD_ENTITY_TRACKING_TRAILS;
 pub use task::_ADD_FLEE_TARGET_COORDS;
 pub use event::_ADD_MODEL_TO_EVENT_MONITOR;
+pub use vehicle::_ADD_MOD_ITEM_TO_VEHICLE;
 pub use path::_ADD_NAVMESH_BLOCKING_VOLUME;
 pub use ped::_ADD_PED_STAY_OUT_VOLUME;
 pub use propset::_ADD_PROP_SET_FOR_VEHICLE;
@@ -5652,6 +5724,7 @@ pub use graphics::_ANIMPOSTFX_SET_POTENCY;
 pub use graphics::_ANIMPOSTFX_SET_STRENGTH;
 pub use graphics::_ANIMPOSTFX_STOP_STACKHASH_POSTFX;
 pub use graphics::_ANIMPOSTFX_STOP_TAG;
+pub use vehicle::_APPLY_VEHICLE_PRESET_BY_HASH;
 pub use ped::_ARE_ALL_AMBIENT_PED_RESERVATIONS_READY;
 pub use law::_ARE_ANY_LAW_PEDS_INVESTIGATING;
 pub use law::_ARE_LAW_PEDS_ENABLED_FOR_TRAIN;
@@ -6007,6 +6080,7 @@ pub use weapon::_REMOVE_ALL_PED_AMMO;
 pub use population::_REMOVE_AMBIENT_AVOIDANCE_RESTRICTION;
 pub use ped::_REMOVE_CLOTHING_ITEM_FROM_PED;
 pub use graphics::_REMOVE_ENTITY_FROM_ENTITY_MASK;
+pub use vehicle::_REMOVE_MOD_ITEM_FROM_VEHICLE;
 pub use ped::_REMOVE_MOTION_TYPE_ASSET;
 pub use path::_REMOVE_NAVMESH_BLOCKING_VOLUME;
 pub use ped::_REMOVE_PED_BLACKBOARD_BOOL;
@@ -6049,6 +6123,7 @@ pub use entity::_SET_CARRIABLE_PICKUP_LIGHT;
 pub use ped::_SET_CURRENT_DEFENSE_AGAINST_PLAYERS_MODIFIER;
 pub use law::_SET_CUSTOM_LAW_DISPATCH_RESPONSE;
 pub use player::_SET_DISABLE_PLAYER_WANTED_LEVEL;
+pub use vehicle::_SET_EMERGENCY_VEHICLE_SIREN_STATE;
 pub use entity::_SET_ENTITY_ANGULAR_VELOCITY;
 pub use entity::_SET_ENTITY_CARRYING_FLAG;
 pub use entity::_SET_ENTITY_COORDS_AND_HEADING;
@@ -7985,6 +8060,13 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("VEHICLE", "SET_HELI_BLADES_FULL_SPEED", 0xef04cb3267a60b06),
     ("VEHICLE", "SET_HELI_BLADES_SPEED", 0xa8495f4e84092cc4),
     ("VEHICLE", "_SET_VEHICLE_DENSITY_MULTIPLIER_CAP", 0x5500241fdeffe663),
+    ("VEHICLE", "CLEAR_VEHICLE_EXCLUSIVE_DRIVERS", 0xd7d7c7a6864e6652),
+    ("VEHICLE", "_APPLY_VEHICLE_PRESET_BY_HASH", 0x6641a3e95c5a9bcf),
+    ("VEHICLE", "_ADD_MOD_ITEM_TO_VEHICLE", 0xf8d9720ab9633c40),
+    ("VEHICLE", "_REMOVE_MOD_ITEM_FROM_VEHICLE", 0xbaf45734dd937c4e),
+    ("VEHICLE", "IS_VEHICLE_SIREN_ON", 0x2bd8340a7e0612f6),
+    ("VEHICLE", "SET_VEHICLE_SIREN", 0xbf8db1700ae93dc1),
+    ("VEHICLE", "_SET_EMERGENCY_VEHICLE_SIREN_STATE", 0x23e82748bcee97b8),
     ("VOLUME", "CREATE_VOLUME_AGGREGATE", 0x2ed60ef9a6090a3e),
     ("VOLUME", "DELETE_VOLUME", 0xa3b9c5acbc079810),
     ("VOLUME", "DOES_VOLUME_EXIST", 0x124ccd5c6d5872f4),

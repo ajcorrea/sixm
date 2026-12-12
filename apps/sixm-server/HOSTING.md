@@ -67,17 +67,17 @@ Type one of these into the running server; it changes at once and is kept in
 | `who everyone` | also anyone: it is on the public server list |
 | `who` | who can join now, and what is in the way if something is |
 
-**You, and people in your home,** always find it under **F7** in the game,
+**You, and people in your home,** always find it under **F8** in the game,
 marked "your network", on the list or not. Your internet address often doesn't
 work from inside your own home; the game knows, and joins directly.
 
 **Friends elsewhere:** type `invite` and send them the line it shows, such as
-`connect sixm-k3f9-x2mq-7hpa`. They type it into the F8 console in the game.
+`connect sixm-k3f9-x2mq-7hpa`. They type it into the F9 console in the game.
 The code stays the same for as long as you keep the server's `.cert` file, also
 when your internet address changes, and it holds no address. Anyone who has it
 can join, so send it to people you want there.
 
-**Everyone:** the list is under F7 in every game and at
+**Everyone:** the list is under F8 in every game and at
 <https://sixm-servers.vercel.app>. It gives players the address your server is
 reached at. How it looks there is in `server.toml`:
 
@@ -130,7 +130,7 @@ and let UDP 30120 through its firewall.
 
 ## 4. How players join
 
-In the game, with sixm loaded: **F7**, and pick a server. Or in the F8
+In the game, with sixm loaded: **F8**, and pick a server. Or in the F9
 console, `connect` with an invite code (`connect sixm-k3f9-x2mq-7hpa`) or an
 address (`connect 1.2.3.4:30120`).
 
@@ -143,8 +143,8 @@ Use a server and client that support first-join onboarding. Set
 \`first_join = true\` at the top level of \`server.toml\` (before \`[list]\`), or
 pass \`--first-join\` to the server. It is off by default. Listed servers
 advertise the setup in both Free Roam and Story Mode. Updated clients show
-the welcome card and starter commands in the F7 browser. Players who join
-directly can set a name with \`name <name>\` in F8 and reconnect if refused.
+the welcome card and starter commands in the F8 browser. Players who join
+directly can set a name with \`name <name>\` in F9 and reconnect if refused.
 
 Names are checked on the server, case-insensitively across both modes.
 A name stays claimed by the player's verified installation identity after
@@ -198,8 +198,23 @@ scripts. Server scripts run on the server; client scripts are sent to every
 player who joins and run in their game. Chat is one, and the place to start
 from: copy `resources/chat` to `resources/mychat` and change it. Then in the
 console: `stop chat`, `refresh`, `start mychat` (two chats would both
-answer `/me`). Set `autostart = false` in the old one's `resource.toml`, or
-delete its folder, so it doesn't start again with the server.
+answer `/me`). Set `autostart = false` in the old one's `resource.toml`, so it
+doesn't start again with the server.
+
+A new server has these:
+
+| | |
+|---|---|
+| `chat`, `voice`, `roster` | text chat, nearby voice, the player list |
+| `car`, `peds` | `/car` and `/dv`; the spawn menu (F3 or `/ped`) |
+| `playerblips` | nearby players on the radar and map (`/blips on\|off`) |
+| `save` | players come back where they left, as the ped they were |
+| `traffic` | players near each other see the same moving cars |
+| `bug`, `crash`, `flight`, `stats` | `/bug`, and crash and stutter reports, into the server's log |
+
+To turn one off for good, set `autostart = false` in its `resource.toml`.
+Deleting its folder works too, but `sixm-server init` (which Docker runs at
+each start) puts a missing default one back.
 
 `resources/README.md` describes everything scripts can do. Scripts run in a
 sandbox (no files, no network, time and memory limits), so a server's
@@ -214,8 +229,45 @@ shows a server of another version as such.
 
 To update: stop the server, replace `sixm-server.exe` with the new one, and
 start it again. Keep `server.toml`, `admins.txt`, the key and certificate,
-and your own resources. Look at the new package's `resources/chat` for
-changes to the chat, if you changed your copy.
+and your own resources. Then run `sixm-server init` in its folder: it adds the
+default resources the server doesn't have yet and changes none of your files.
+Look at the new package's `resources/chat` for changes to the chat, if you
+changed your copy.
+
+## 9. On Linux, in Docker
+
+`apps/sixm-server/docker/` builds the server for Linux and runs it in a
+container: for a rented server or a box that is always on. From the
+repository's root, on the machine that will run it:
+
+```
+git clone https://github.com/traidy2222/sixm.git && cd sixm
+mkdir -p apps/sixm-server/docker/data
+sudo chown 10001:10001 apps/sixm-server/docker/data   # the container's user
+docker compose -f apps/sixm-server/docker/compose.yml up -d --build
+```
+
+The first build takes some minutes. The first start writes `server.toml`,
+`admins.txt` and the resources into `apps/sixm-server/docker/data/`: change
+`who` and the `[list]` part there (a rented server has no router to ask, so
+set `open_port = false`), then
+`docker compose -f apps/sixm-server/docker/compose.yml restart -t 15`. Let UDP 30120
+through the machine's firewall (`sudo ufw allow 30120/udp`, and any firewall
+in your provider's panel).
+
+| | |
+|---|---|
+| `docker attach sixm-server` | the console (`who`, `invite`, `players`, `admin add`): leave it with Ctrl+P then Ctrl+Q. Ctrl+C there stops the server, but `restart: unless-stopped` starts it again straight away |
+| `docker logs -f sixm-server` | what it says |
+| `docker compose -f apps/sixm-server/docker/compose.yml restart -t 15` | restart it; it gets 15 s to leave the list cleanly |
+| `docker compose -f apps/sixm-server/docker/compose.yml stop` | stop it until you start it again (`... start`), also after a reboot |
+| `git pull`, then the `up -d --build` line again | update it; `data/` is kept |
+
+Every start runs `sixm-server init`, which only writes files that are
+missing: your edited `server.toml`, `admins.txt` and resources are kept. The
+server makes its key and certificate (`sixm-server.key`, `sixm-server.cert`)
+in `data/` on its first start and reuses them after. Keep `data/` backed up:
+the key and certificate are your server's identity.
 
 ## On Linux
 

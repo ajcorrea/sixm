@@ -297,7 +297,11 @@ fn main() {
                 }
                 println!("next: look over server.toml, then run sixm-server (HOSTING.md has the rest)");
             }
-            Err(e) => eprintln!("init: {e}"),
+            Err(e) => {
+                eprintln!("init: {e}");
+                // A script (the Docker entrypoint) must not start a half-written server.
+                std::process::exit(1);
+            }
         },
         None => {
             let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient, ..World::default() };
@@ -1276,7 +1280,7 @@ fn bot(
                 .players
                 .values()
                 .map(|p| {
-                    let rtt = v.player_rtt.get(&p.id).map_or("-".into(), |d| format!("{:.1} ms", d.as_secs_f64() * 1000.0));
+                    let rtt = v.ping_of(p.id).map_or("-".into(), |d| format!("{:.1} ms", d.as_secs_f64() * 1000.0));
                     format!("#{} {} ({rtt})", p.id, p.name)
                 })
                 .collect();

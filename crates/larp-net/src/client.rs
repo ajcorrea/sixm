@@ -12,8 +12,10 @@ use tokio::sync::mpsc;
 
 use crate::identity::Identity;
 use crate::meet::Ways;
+use crate::feed::Thing;
+use crate::outbox::{Kind, Outbox, said};
 use crate::socket::Shared;
-use crate::proto::{Bundle, ClientMsg, Impact, ResourceRef, DEFAULT_PORT, Datagram, NetObject, ObjectKind, PlayerInfo, PlayerState, ServerMsg, VERSION, World, read_msg, write_msg};
+use crate::proto::{Bundle, ClientMsg, DEFAULT_PORT, Datagram, EntityRef, Impact, NetObject, ObjectKind, PlayerInfo, PlayerState, ResourceRef, ServerMsg, VERSION, VehicleRadio, World, read_msg, write_msg};
 use crate::{Error, tls};
 #[path="ped_tag.rs"] mod ped_tag;
 
@@ -99,13 +101,19 @@ pub struct View {
     pub status: String,
     pub street_session: Option<u64>,
     pub street_denied: Option<u32>,
+    /// True when the server advertised full [`crate::VehicleLooks`] support in Welcome.
+    pub vehicle_looks: bool,
     pub id: Option<u32>,
     /// Everyone else, by id.
     pub players: BTreeMap<u32, PlayerInfo>,
     /// The last round trip to the server (datagram echo).
     pub server_rtt: Option<Duration>,
-    /// The last ping round trip to each player.
+    /// The round trip to each player: through the server, so our own way to
+    /// it and theirs together. Of the last few pings the middle one, as one
+    /// that met a lost packet says nothing about the line.
     pub player_rtt: HashMap<u32, Duration>,
+    /// The last pings [`View::player_rtt`] is taken from.
+    pub rtts: HashMap<u32, std::collections::VecDeque<Duration>>,
     /// Each player's latest state and when it came.
     pub states: HashMap<u32, (PlayerState, Instant)>,
     /// Each player's last [`HISTORY`] states in the order sent, each with
@@ -134,9 +142,22 @@ pub struct View {
     pub object_states: HashMap<u32, (PlayerState, Instant)>,
     /// Each shared ped's latest body pose: its count, its bytes, when it came.
     pub object_poses: HashMap<u32, (u32, std::sync::Arc<[u8]>, Instant)>,
+    /// Each player's latest car radio state: its count, radio, when it came.
+    pub player_radios: HashMap<u32, (u32, VehicleRadio, Instant)>,
+    /// Each shared vehicle's latest car radio state: its count, radio, when it came.
+    pub object_radios: HashMap<u32, (u32, VehicleRadio, Instant)>,
     /// Each object's last [`HISTORY`] states, as [`View::history`] (NPC
     /// clones play them back the way puppets do).
     pub object_history: HashMap<u32, std::collections::VecDeque<(PlayerState, Instant)>>,
+    /// Objects whose owner changed, and when: lights in their samples are the old
+    /// owner's until [`HANDOFF_LIGHTS_QUIET`] has passed (object datagrams name no
+    /// sender, so a late one from the old owner cannot be told apart).
+    pub object_handoff: HashMap<u32, Instant>,
+    /// Objects whose new owner has not yet confirmed it sends lights: the start
+    /// of its current run of lit samples, if any. An owner on an older build
+    /// never sends them, so a late lit sample from the old owner would stay on
+    /// the copy: while unconfirmed, a sample without lights clears them.
+    pub object_lights_unconfirmed: HashMap<u32, Option<Instant>>,
     /// Whose game runs the people around us: `Some(leader)`, or ours.
     pub population_leader: Option<u32>,
     /// While ours: how many players near us show clones of our people.
@@ -144,15 +165,32 @@ pub struct View {
 }
 
 impl View {
+    /// What a game calls a player's ping: their own round trip to the
+    /// server. Ours to them, less our own.
+    pub fn ping_of(&self, id: u32) -> Option<Duration> {
+        Some(self.player_rtt.get(&id)?.saturating_sub(self.server_rtt?))
+    }
+
+    fn heard_pong(&mut self, id: u32, rtt: Duration) {
+        let kept = self.rtts.entry(id).or_default();
+        kept.push_back(rtt);
+        if kept.len() > 5 { kept.pop_front(); }
+        let mut sorted: Vec<_> = kept.iter().copied().collect();
+        sorted.sort_unstable();
+        self.player_rtt.insert(id, sorted[(sorted.len() - 1) / 2]);
+    }
+
     // Unreliable frames may straddle a reliable leave, join or zone change.
     fn clear_peer_samples(&mut self, id: u32) {
         self.states.remove(&id);
         self.history.remove(&id);
         self.poses.remove(&id);
+        self.player_radios.remove(&id);
         self.looks.remove(&id);
         self.look_variants.remove(&id);
         self.look_received.remove(&id);
         self.player_rtt.remove(&id);
+        self.rtts.remove(&id);
         self.voice.retain(|frame| frame.0 != id);
     }
 
@@ -168,7 +206,64 @@ impl View {
         }
     }
 
+    /// Object radio needs the server's `(owner, epoch)` stamp to match the
+    /// ownership period we know: a late packet from an earlier period, even of
+    /// the same owner, never becomes the new period's baseline. Every server
+    /// that relays radio stamps it, so an unstamped one is dropped.
+    fn heard_radio(&mut self, target: EntityRef, seq: u32, radio: VehicleRadio, stamp: Option<(u32, u32)>) {
+        match target {
+            EntityRef::Player(id) => {
+                let driving = self.states.get(&id).is_some_and(|(s, _)| is_player_driver(s));
+                if self.players.contains_key(&id)
+                    && driving
+                    && self.player_radios.get(&id).is_none_or(|r| in_order(r.0, seq, r.2))
+                {
+                    self.player_radios.insert(id, (seq, radio, Instant::now()));
+                }
+            }
+            EntityRef::Object(id) => {
+                let known = self.objects.get(&id).is_some_and(|o| o.kind == ObjectKind::Vehicle && Some((o.owner, o.owner_epoch)) == stamp);
+                if known && self.object_radios.get(&id).is_none_or(|r| in_order(r.0, seq, r.2)) {
+                    self.object_radios.insert(id, (seq, radio, Instant::now()));
+                }
+            }
+        }
+    }
+
+    /// An object changed hands: the lights in the samples kept from the old owner
+    /// are dropped, so a copy whose lights were just reset is not lit again from
+    /// them (a new owner on an older build may never send lights to replace them).
+    fn owner_changed(&mut self, id: u32, now: Instant) {
+        self.object_handoff.retain(|_, t| now.saturating_duration_since(*t) < HANDOFF_LIGHTS_QUIET);
+        self.object_handoff.insert(id, now);
+        self.object_lights_unconfirmed.insert(id, None);
+        if let Some((s, _)) = self.object_states.get_mut(&id) {
+            s.lights = None;
+        }
+        if let Some(h) = self.object_history.get_mut(&id) {
+            for (s, _) in h.iter_mut() {
+                s.lights = None;
+            }
+        }
+    }
+
+    /// An object update: a new owner has its own pose sequence, and a new
+    /// ownership period its own radio sequence.
+    fn heard_object_owner(&mut self, id: u32, owner: u32, epoch: u32) {
+        let Some(o) = self.objects.get(&id) else { return };
+        if o.owner != owner {
+            self.object_poses.remove(&id);
+        }
+        if (o.owner, o.owner_epoch) != (owner, epoch) {
+            self.object_radios.remove(&id);
+        }
+    }
+
     fn heard_motion(&mut self, id: u32, state: PlayerState, object: bool) {
+        self.heard_motion_at(id, state, object, Instant::now());
+    }
+
+    fn heard_motion_at(&mut self, id: u32, state: PlayerState, object: bool, now: Instant) {
         let (states, history) = if object {
             if !self.objects.contains_key(&id) { return; }
             (&mut self.object_states, &mut self.object_history)
@@ -177,11 +272,32 @@ impl View {
             (&mut self.states, &mut self.history)
         };
         if states.get(&id).is_some_and(|(s, at)| !in_order(s.seq, state.seq, *at)) { return; }
-        let now = Instant::now();
+        let mut state = state;
+        if object && self.object_handoff.get(&id).is_some_and(|t| now.saturating_duration_since(*t) < HANDOFF_LIGHTS_QUIET) {
+            state.lights = None;
+        } else if object && let Some(run) = self.object_lights_unconfirmed.get_mut(&id) {
+            match state.lights {
+                // Confirmed by lit samples spanning the quiet window with none
+                // unlit between: a legacy owner's samples would have broken the run.
+                Some(_) => {
+                    let since = *run.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= HANDOFF_LIGHTS_QUIET {
+                        self.object_lights_unconfirmed.remove(&id);
+                    }
+                }
+                None => {
+                    *run = None;
+                    state.lights = Some(crate::proto::VehicleLights::default());
+                }
+            }
+        }
         states.insert(id, (state, now));
         let h = history.entry(id).or_default();
         h.push_back((state, now));
         while h.len() > HISTORY { h.pop_front(); }
+        if !object && !is_player_driver(&state) {
+            self.player_radios.remove(&id);
+        }
     }
 
     /// Limit step corrections on delayed snapshots, never across epochs.
@@ -216,6 +332,7 @@ enum Cmd {
     State(PlayerState),
     Pose(u32, Vec<u8>),
     ObjectPose(u32, u32, Vec<u8>),
+    Radio(EntityRef, u32, VehicleRadio),
     Voice(u32, Vec<u8>),
     Msg(ClientMsg),
     Object(u32, PlayerState),
@@ -396,6 +513,12 @@ impl Client {
         }
     }
 
+    /// Car radio state for our driven vehicle (`EntityRef::Player(0)`) or a
+    /// shared vehicle we own (`EntityRef::Object(id)`).
+    pub fn send_radio(&self, target: EntityRef, seq: u32, radio: VehicleRadio) {
+        let _ = self.cmd.send(Cmd::Radio(target, seq, radio));
+    }
+
     pub fn send_state(&self, state: PlayerState) {
         let _ = self.cmd.send(Cmd::State(state));
     }
@@ -460,6 +583,15 @@ impl Client {
     /// Send only after an object from the server advertised a paint epoch.
     pub fn vehicle_paint(&self, object: u32, epoch: u64, model: u64, paint: crate::VehiclePaint) {
         let _ = self.cmd.send(Cmd::Msg(ClientMsg::VehiclePaint { object, epoch, model, paint }));
+    }
+
+    /// Sends a versioned full [`crate::VehicleLooks`] baseline or revision for `object`.
+    /// Silently ignored when connected to an older server that did not advertise support.
+    pub fn vehicle_looks(&self, object: u32, looks: crate::VehicleLooks) {
+        if !lock(&self.view).vehicle_looks {
+            return;
+        }
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::VehicleLooks { object, looks }));
     }
 
     pub fn take(&self, object: u32) {
@@ -633,12 +765,15 @@ async fn run(
     let nonce = tls::unhex(&nonce).ok_or_else(|| Error::Protocol("challenge not hex".into()))?;
     write_msg(&mut send, &ClientMsg::Proof { signature: identity.sign_hex(&nonce) }).await?;
     let (id, players) = match read_msg::<ServerMsg>(&mut recv).await? {
-        Some(ServerMsg::Welcome { id, players, world, objects, resources,street_session }) => {
+        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks }) => {
             let mut v = lock(&view);
             v.record_world(world, Instant::now());
-            v.street_session=street_session.filter(|_|street);
+            v.street_session = street_session.filter(|_| street);
+            v.vehicle_looks = vehicle_looks.unwrap_or(false);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
             v.object_poses.clear();
+            v.player_radios.clear();
+            v.object_radios.clear();
             drop(v);
             let _ = events.send(Event::World(world));
             for o in objects {
@@ -661,6 +796,7 @@ async fn run(
     }
     let _ = events.send(Event::Connected { id, players: players.len() });
 
+    let out = Outbox::new(conn.clone(), Duration::ZERO);
     let start = Instant::now();
     let mut pings: HashMap<u64, (u32, Instant)> = HashMap::new();
     let mut next_nonce = 1u64;
@@ -694,20 +830,23 @@ async fn run(
                     write_msg(&mut send, &ClientMsg::Ping { to, nonce }).await?;
                 }
                 Some(Cmd::State(s)) => {
-                    let _ = conn.send_datagram(Datagram::State { from: 0, state: s }.encode().into());
+                    out.send(Kind::State(Thing::Player(0), said(&s)), Datagram::State { from: 0, state: s }.encode().into());
                 }
                 Some(Cmd::Voice(seq, frame)) => {
                     let _ = conn.send_datagram(crate::proto::encode_voice(0, seq, &frame).into());
                 }
                 Some(Cmd::Pose(seq, pose)) => {
-                    let _ = conn.send_datagram(crate::proto::encode_pose(0, seq, &pose).into());
+                    out.send(Kind::Pose(Thing::Player(0)), crate::proto::encode_pose(0, seq, &pose).into());
                 }
                 Some(Cmd::ObjectPose(id, seq, pose)) => {
-                    let _ = conn.send_datagram(crate::proto::encode_object_pose(id, seq, &pose).into());
+                    out.send(Kind::Pose(Thing::Object(id)), crate::proto::encode_object_pose(id, seq, &pose).into());
+                }
+                Some(Cmd::Radio(target, seq, radio)) => {
+                    let _ = conn.send_datagram(crate::proto::encode_radio(target, seq, radio).into());
                 }
                 Some(Cmd::Msg(m)) => write_msg(&mut send, &m).await?,
                 Some(Cmd::Object(id, s)) => {
-                    let _ = conn.send_datagram(Datagram::Object { id, state: s }.encode().into());
+                    out.send(Kind::State(Thing::Object(id), said(&s)), Datagram::Object { id, state: s }.encode().into());
                 }
                 Some(Cmd::Away) => {
                     let _ = write_msg(&mut send, &ClientMsg::Away).await;
@@ -750,7 +889,7 @@ async fn run(
                 Some(ServerMsg::Pong { from, nonce }) => {
                     if let Some((to, at)) = pings.remove(&nonce) && to == from {
                         let rtt = at.elapsed();
-                        lock(&view).player_rtt.insert(from, rtt);
+                        lock(&view).heard_pong(from, rtt);
                         let _ = events.send(Event::Pong { from, rtt });
                     }
                 }
@@ -781,9 +920,10 @@ async fn run(
                 Some(ServerMsg::Object { mut object }) => {
                     let mut v=lock(&view);
                     let old=v.objects.get(&object.id).map(|o|(o.owner,o.tag));
-                    // The new owner has its own pose sequence.
+                    v.heard_object_owner(object.id, object.owner, object.owner_epoch);
+                    // The old owner's lights are not the new owner's.
                     if old.is_some_and(|(owner, _)| owner != object.owner) {
-                        v.object_poses.remove(&object.id);
+                        v.owner_changed(object.id, Instant::now());
                     }
                     object.tag=ped_tag::observed_tag(object.kind==ObjectKind::Ped,old,object.owner,object.tag);
                     v.objects.insert(object.id,object.clone());
@@ -795,7 +935,10 @@ async fn run(
                     v.objects.remove(&object);
                     v.object_states.remove(&object);
                     v.object_poses.remove(&object);
+                    v.object_radios.remove(&object);
                     v.object_history.remove(&object);
+                    v.object_handoff.remove(&object);
+                    v.object_lights_unconfirmed.remove(&object);
                     drop(v);
                     let _ = events.send(Event::Removed(object));
                 }
@@ -826,6 +969,11 @@ async fn run(
                         if known && newer {
                             v.object_poses.insert(id, (seq, pose.into(), Instant::now()));
                         }
+                    }
+                }
+                Ok(bytes) if crate::proto::decode_radio(&bytes).is_some() => {
+                    if let Some((target, seq, radio)) = crate::proto::decode_radio(&bytes) {
+                        lock(&view).heard_radio(target, seq, radio, crate::proto::radio_owner(&bytes));
                     }
                 }
                 Ok(bytes) => match Datagram::decode(&bytes) {
@@ -863,6 +1011,11 @@ async fn run(
     Ok(why)
 }
 
+fn is_player_driver(state: &PlayerState) -> bool {
+    let driving = crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER;
+    state.vehicle != 0 && state.seat == -1 && state.flags & driving == driving
+}
+
 /// Whether `seq` comes after `last` (taken at `at`), counting round the
 /// wrap. A sender that started counting again (a reload, a restart) sends
 /// numbers that look old: once nothing newer has come for a second, its
@@ -871,6 +1024,8 @@ fn in_order(last: u32, seq: u32, at: Instant) -> bool {
     seq.wrapping_sub(last).wrapping_sub(1) < u32::MAX / 2 || at.elapsed() >= RESTARTED_AFTER
 }
 const RESTARTED_AFTER: Duration = Duration::from_secs(1);
+/// After a handoff, how long object samples' lights are taken as the old owner's.
+pub const HANDOFF_LIGHTS_QUIET: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
 mod order_tests {
@@ -903,7 +1058,7 @@ mod order_tests {
         assert!(v.states.is_empty() && v.poses.is_empty());
 
         let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
         v.objects.insert(id, object);
         v.heard_motion(id, high, true);
         assert_eq!(v.object_history[&id].len(), 1);
@@ -912,6 +1067,76 @@ mod order_tests {
         v.object_history.remove(&id);
         v.heard_motion(id, high, true);
         assert!(v.object_states.is_empty() && v.object_history.is_empty());
+    }
+
+    #[test]
+    fn a_handoff_drops_the_old_owners_lights_before_the_first_new_sample() {
+        use crate::proto::VehicleLights;
+        let mut v = View::default();
+        let id = 9;
+        let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+        v.objects.insert(id, object);
+        let lit = Some(VehicleLights { flags: 1, siren: 2 });
+        v.heard_motion(id, PlayerState { seq: 10, lights: lit, ..Default::default() }, true);
+        v.heard_motion(id, PlayerState { seq: 11, lights: lit, ..Default::default() }, true);
+        // Owner 2 hands the car to owner 3: before 3 sends anything, nothing kept
+        // carries 2's lights.
+        let t = Instant::now();
+        v.owner_changed(id, t);
+        assert_eq!(v.object_states[&id].0.lights, None);
+        assert!(v.object_history[&id].iter().all(|(s, _)| s.lights.is_none()));
+        // A late datagram from the old owner, just after the handoff: its motion
+        // is kept, its lights are not.
+        v.heard_motion(id, PlayerState { seq: 12, lights: lit, ..Default::default() }, true);
+        assert_eq!(v.object_states[&id].0.seq, 12);
+        assert_eq!(v.object_states[&id].0.lights, None);
+        // Past the quiet window the new owner's lights are taken.
+        v.object_handoff.insert(id, t - HANDOFF_LIGHTS_QUIET);
+        v.heard_motion(id, PlayerState { seq: 13, lights: lit, ..Default::default() }, true);
+        assert_eq!(v.object_states[&id].0.lights, lit);
+    }
+
+    #[test]
+    fn a_late_lit_sample_is_cleared_by_a_legacy_new_owners_updates() {
+        use crate::proto::VehicleLights;
+        let mut v = View::default();
+        let id = 9;
+        let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+        v.objects.insert(id, object);
+        let lit = Some(VehicleLights { flags: 1, siren: 2 });
+        let off = Some(VehicleLights::default());
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        v.heard_motion_at(id, PlayerState { seq: 10, lights: lit, ..Default::default() }, true, t);
+        // Handed to owner 3, on a build that sends no lights.
+        v.owner_changed(id, t);
+        // A late sample from owner 2 arrives after the quiet window: shown...
+        v.heard_motion_at(id, PlayerState { seq: 11, lights: lit, ..Default::default() }, true, ms(600));
+        assert_eq!(v.object_states[&id].0.lights, lit);
+        // ...until owner 3's next regular update, which clears it.
+        v.heard_motion_at(id, PlayerState { seq: 12, ..Default::default() }, true, ms(633));
+        assert_eq!(v.object_states[&id].0.lights, off);
+        // Every later legacy update keeps it cleared, after a second late sample too.
+        v.heard_motion_at(id, PlayerState { seq: 13, lights: lit, ..Default::default() }, true, ms(650));
+        for (seq, at) in [(14, 666), (15, 700), (16, 2000)] {
+            v.heard_motion_at(id, PlayerState { seq, ..Default::default() }, true, ms(at));
+            assert_eq!(v.object_states[&id].0.lights, off, "an unconfirmed override stayed at {at} ms");
+        }
+        assert!(v.object_lights_unconfirmed.contains_key(&id));
+
+        // A new owner on this build sends lights with every sample: confirmed
+        // once they span the quiet window. After that a sample it could not
+        // read sends no lights and the copy keeps what it shows, as before.
+        v.owner_changed(id, ms(3000));
+        for n in (3500..=4100).step_by(33) {
+            v.heard_motion_at(id, PlayerState { seq: 100 + n as u32, lights: lit, ..Default::default() }, true, ms(n));
+            assert_eq!(v.object_states[&id].0.lights, lit);
+        }
+        assert!(!v.object_lights_unconfirmed.contains_key(&id));
+        v.heard_motion_at(id, PlayerState { seq: 5000, ..Default::default() }, true, ms(4200));
+        assert_eq!(v.object_states[&id].0.lights, None);
     }
 
     #[test]
@@ -924,6 +1149,165 @@ mod order_tests {
         // ...taken once it has been quiet for a second.
         let quiet = Instant::now() - Duration::from_millis(1100);
         assert!(in_order(1665, 1, quiet));
+    }
+
+    #[test]
+    fn player_radio_requires_driver_state_and_clears_when_peer_stops_driving() {
+        use crate::proto::{RADIO_ENABLED, flags};
+
+        let mut v = View::default();
+        let id = 9;
+        v.players.insert(id, PlayerInfo { id, name: "Peer".into(), key: String::new() });
+        let radio = VehicleRadio { flags: RADIO_ENABLED, station_hash: 0x1111, ..Default::default() };
+
+        // Before any state or while on foot: player radio is ignored.
+        v.heard_radio(EntityRef::Player(id), 1, radio, None);
+        assert!(!v.player_radios.contains_key(&id));
+        v.heard_motion(id, PlayerState { seq: 1, ..Default::default() }, false);
+        v.heard_radio(EntityRef::Player(id), 2, radio, None);
+        assert!(!v.player_radios.contains_key(&id));
+
+        // While driving (`IN_VEHICLE | DRIVER`, seat -1): accepted.
+        let driving = PlayerState {
+            seq: 2,
+            vehicle: 0xABC,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            ..Default::default()
+        };
+        v.heard_motion(id, driving, false);
+        v.heard_radio(EntityRef::Player(id), 3, radio, None);
+        assert_eq!(v.player_radios.get(&id).map(|r| (r.0, r.1)), Some((3, radio)));
+
+        // Switching to passenger drops the stale entry and blocks new player radio.
+        let passenger = PlayerState {
+            seq: 3,
+            vehicle: 0xABC,
+            seat: 0,
+            flags: flags::IN_VEHICLE,
+            ..Default::default()
+        };
+        v.heard_motion(id, passenger, false);
+        assert!(!v.player_radios.contains_key(&id));
+        v.heard_radio(EntityRef::Player(id), 4, radio, None);
+        assert!(!v.player_radios.contains_key(&id));
+
+        // Stepping out on foot also drops any driver radio entry.
+        v.heard_motion(id, PlayerState { seq: 4, ..driving }, false);
+        v.heard_radio(EntityRef::Player(id), 5, radio, None);
+        assert!(v.player_radios.contains_key(&id));
+        v.heard_motion(id, PlayerState { seq: 5, ..Default::default() }, false);
+        assert!(!v.player_radios.contains_key(&id));
+    }
+
+    #[test]
+    fn object_radio_from_an_old_owner_never_sets_the_new_baseline() {
+        use crate::proto::RADIO_ENABLED;
+
+        let (id, old, new) = (40, 2, 3);
+        let car = |owner| NetObject { id, owner, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+        // As the server hands it on and the receive loop takes `ServerMsg::Object`.
+        let hand_over = |v: &mut View, owner| {
+            let mut o = v.objects[&id].clone();
+            o.assign_owner(owner);
+            v.heard_object_owner(id, o.owner, o.owner_epoch);
+            v.objects.insert(id, o);
+        };
+        let (old, new) = ((old, 0), (new, 1));
+        let station = |hash| VehicleRadio { flags: RADIO_ENABLED, station_hash: hash, ..Default::default() };
+        let (a, b) = (station(0xA), station(0xB));
+
+        // Old owner's packet comes before the handover: kept, then cleared by it.
+        let mut v = View::default();
+        v.objects.insert(id, car(old.0));
+        v.heard_radio(EntityRef::Object(id), 500, a, Some(old));
+        assert_eq!(v.object_radios[&id].1, a);
+        hand_over(&mut v, new.0);
+        assert!(!v.object_radios.contains_key(&id));
+        v.heard_radio(EntityRef::Object(id), 1, b, Some(new));
+        assert_eq!(v.object_radios[&id].1, b);
+
+        // Old owner's packet comes after the handover: dropped, before and
+        // after the new owner's first packet.
+        let mut v = View::default();
+        v.objects.insert(id, car(old.0));
+        v.heard_radio(EntityRef::Object(id), 500, a, Some(old));
+        hand_over(&mut v, new.0);
+        v.heard_radio(EntityRef::Object(id), 501, a, Some(old));
+        assert!(!v.object_radios.contains_key(&id), "late old-owner packet became the baseline");
+        v.heard_radio(EntityRef::Object(id), 1, b, Some(new));
+        v.heard_radio(EntityRef::Object(id), 502, a, Some(old));
+        assert_eq!(v.object_radios[&id].0, 1);
+        assert_eq!(v.object_radios[&id].1, b);
+
+        // The new owner's packet before we hear of the handover waits for it;
+        // an unstamped packet is never taken.
+        let mut v = View::default();
+        v.objects.insert(id, car(old.0));
+        v.heard_radio(EntityRef::Object(id), 1, b, Some(new));
+        assert!(!v.object_radios.contains_key(&id));
+        v.heard_radio(EntityRef::Object(id), 2, a, None);
+        assert!(!v.object_radios.contains_key(&id));
+        // The right owner without its epoch is no stamp either.
+        v.heard_radio(EntityRef::Object(id), 3, a, Some((old.0, 7)));
+        assert!(!v.object_radios.contains_key(&id));
+    }
+
+    #[test]
+    fn object_radio_from_an_earlier_period_of_the_same_owner_is_dropped() {
+        use crate::proto::RADIO_ENABLED;
+
+        let (id, a_id, b_id) = (41, 2, 3);
+        let mut car = NetObject { id, owner: a_id, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+        let station = |hash| VehicleRadio { flags: RADIO_ENABLED, station_hash: hash, ..Default::default() };
+        let (first, second, theirs) = (station(0xA1), station(0xA2), station(0xB));
+        let mut v = View::default();
+        // As the receive loop takes `ServerMsg::Object` after a server handover.
+        let hand_over = |v: &mut View, car: &mut NetObject, to| {
+            car.assign_owner(to);
+            v.heard_object_owner(id, car.owner, car.owner_epoch);
+            v.objects.insert(id, car.clone());
+            (car.owner, car.owner_epoch)
+        };
+
+        // A's first period: radio up to seq 900, stamped as the server would.
+        v.objects.insert(id, car.clone());
+        let a1 = (car.owner, car.owner_epoch);
+        v.heard_radio(EntityRef::Object(id), 900, first, Some(a1));
+        assert_eq!(v.object_radios[&id].1, first);
+
+        // A to B to A.
+        let b = hand_over(&mut v, &mut car, b_id);
+        v.heard_radio(EntityRef::Object(id), 5, theirs, Some(b));
+        assert_eq!(v.object_radios[&id].1, theirs);
+        let a2 = hand_over(&mut v, &mut car, a_id);
+        assert_eq!(a2.0, a1.0);
+        assert_ne!(a2.1, a1.1);
+        assert!(!v.object_radios.contains_key(&id));
+
+        // A late packet from A's first period, before A's second period has sent
+        // anything: it would pass an owner-only check, and with a higher seq.
+        let raw = crate::proto::encode_radio_owned(EntityRef::Object(id), 901, first, a1.0, a1.1);
+        let (target, seq, radio) = crate::proto::decode_radio(&raw).unwrap();
+        v.heard_radio(target, seq, radio, crate::proto::radio_owner(&raw));
+        assert!(!v.object_radios.contains_key(&id), "a late packet from A's first period became the baseline");
+        // A late packet from B's period is dropped too.
+        v.heard_radio(EntityRef::Object(id), 6, theirs, Some(b));
+        assert!(!v.object_radios.contains_key(&id));
+
+        // A's second period starts its own sequence, low as it may be.
+        v.heard_radio(EntityRef::Object(id), 1, second, Some(a2));
+        assert_eq!((v.object_radios[&id].0, v.object_radios[&id].1), (1, second));
+        // And the first period's packets stay out after it, too.
+        v.heard_radio(EntityRef::Object(id), 902, first, Some(a1));
+        assert_eq!(v.object_radios[&id].1, second);
+
+        // An update that changes nothing keeps the period's baseline.
+        let same = car.clone();
+        v.heard_object_owner(id, same.owner, same.owner_epoch);
+        assert_eq!(v.object_radios[&id].1, second);
     }
 }
 

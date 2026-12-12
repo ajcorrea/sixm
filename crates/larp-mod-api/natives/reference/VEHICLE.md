@@ -2,6 +2,8 @@
 
 | hash | name | signature | status | notes |
 |---|---|---|---|---|
+| F8D9720AB9633C40 | _ADD_MOD_ITEM_TO_VEHICLE | void _ADD_MOD_ITEM_TO_VEHICLE(Vehicle vehicle, uint32_t item) | ours | title+0x4A7E390 -> worker +0x4ABE000. Reads a vehicle guid and a fitted item key and queues the item on the vehicle's mod component, in place of the item in its slot. Returns nothing: only a read of the fitted items shows whether it took. Live 1.0.2.1 (docs/vehicle-paint-sync.md): one paint item on a stopped, empty car with a matching kit read back changed. sixm checks each item's slot in the local catalog first and writes only to stopped, empty cars. |
+| 6641A3E95C5A9BCF | _APPLY_VEHICLE_PRESET_BY_HASH | void _APPLY_VEHICLE_PRESET_BY_HASH(Vehicle vehicle, uint32_t preset) | untested | title+0x4A7E950 -> worker +0x4ABD8E0 (IDA on 1.0.2.1). Reads a vehicle guid and a 32-bit preset hash, then sets the mod component's kit (+0x2E0) and preset (+0x2E4), removes the items the preset lacks and fits its items. sixm does not call it: no catalog check for a preset hash is known yet, so remote looks never drive it. |
 | A5E49BD65F5BDBAF | ARE_ANY_VEHICLE_SEATS_FREE | bool ARE_ANY_VEHICLE_SEATS_FREE(Vehicle p0, bool p1) | db | title+0x4a7ebf0 |
 | 5D6E3ED8190FB1A0 |  | slots `v` -> `q` |  | title+0x4a7ec60 |
 | 4563A26F481C4259 |  | slots `v` -> `q` |  | title+0x4a7ecc0 |
@@ -29,6 +31,7 @@
 | 8220BB95272A44A8 |  | slots `-` -> `-` |  | title+0x4a7faf0 |
 | 7DA10FE89C13A666 |  | slots `v i i i` -> `-` |  | title+0x4a7fb30 |
 | EDDCDDDD92A5C845 |  | slots `-` -> `-` |  | title+0x4a7fb90 |
+| D7D7C7A6864E6652 | CLEAR_VEHICLE_EXCLUSIVE_DRIVERS | void CLEAR_VEHICLE_EXCLUSIVE_DRIVERS(Vehicle vehicle) | untested | title+0x4A7FCE0 -> 0x4ABB750 -> CVehicleSeatManager::ClearExclusiveDrivers (0x4119BC0). Clears both exclusive-driver slots at [seat_mgr + 0xF30] so normal driver entry works again. Identified from GotTwoApples passenger-models research. |
 | 3CED96829F482E23 | _GET_TRAIN_CARRIAGE_TRAILER_NUMBER | int _GET_TRAIN_CARRIAGE_TRAILER_NUMBER(Vehicle p0) | db | title+0x4a80060 |
 | E964952958DEF7B3 | CREATE_VEHICLE | Any CREATE_VEHICLE(Any s0, Any s1, Any s2, Any s3, Any s4, Any s5, Any s6, Any s7, Any s8, Any s9, Any s10, Any s11, Any s12, Any s13) | ours | title+0x4A80260. Takes a 60h-byte creation struct by value in slots 0-11 (+0 model, +8 int flag, +20h position x,y,z, +30h heading in radians, bools from +38h), then slot 12 (u64) and 13 (u32). Checks the model's type is 5 (vehicle). Asynchronous like CREATE_PED (found after with GET_CLOSEST_VEHICLE by place and model), and refused the same way for a script class that may not own entities. sixm builds the struct as: +0 model, +18h 0xffffffff00000000, +20h pos, +30h heading (radians), +38h 0xffffffff00010000. |
 | 7A0E80085CEDF5EC | DELETE_ALL_TRAINS | void DELETE_ALL_TRAINS() | db | title+0x4a804a0 |
@@ -298,7 +301,7 @@
 | 75184D8663916D1F |  | slots `v` -> `q` |  | title+0x4a8a6c0 |
 | 355B131B1FAD3E4E | IS_VEHICLE_SEAT_FREE | bool IS_VEHICLE_SEAT_FREE(Vehicle p0, int p1) | db | title+0x4a8a720 |
 | C32047AEEAF9E21B |  | slots `v` -> `q` |  | title+0x4a8a780 |
-| 2BD8340A7E0612F6 |  | slots `v` -> `q` |  | title+0x4a8a7e0 |
+| 2BD8340A7E0612F6 | IS_VEHICLE_SIREN_ON | bool IS_VEHICLE_SIREN_ON(Vehicle vehicle) | untested | title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's siren is on. |
 | 72A056E47F0055EC |  | slots `v` -> `q` |  | title+0x4a8a840 |
 | 14E9193CDDCCA2CF |  | slots `v` -> `q` |  | title+0x4a8a8a0 |
 | A6F8F9EADD35F464 |  | slots `v` -> `q` |  | title+0x4a8a900 |
@@ -311,6 +314,7 @@
 | C1FA4ED3F186EF59 | IS_VEHICLE_WINDOW_INTACT | bool IS_VEHICLE_WINDOW_INTACT(Vehicle p0, int p1) | db | title+0x4a8abd0 |
 | 8B353295CA526C73 | MODIFY_VEHICLE_TOP_SPEED | void MODIFY_VEHICLE_TOP_SPEED(Vehicle p0, float p1) | db | title+0x4a8be20 |
 | B6BD7F776A5B4AEC |  | slots `v i` -> `-` |  | title+0x4a8be80 |
+| BAF45734DD937C4E | _REMOVE_MOD_ITEM_FROM_VEHICLE | void _REMOVE_MOD_ITEM_FROM_VEHICLE(Vehicle vehicle, uint32_t item) | untested | title+0x4A8CF40 -> worker +0x4AA5360 (IDA on 1.0.2.1). Reads a vehicle guid and a fitted item key and takes the item off the mod component. Returns nothing. sixm does not call it yet. |
 | A4C70A527775B198 | REMOVE_VEHICLE_ASSET | void REMOVE_VEHICLE_ASSET(Any p0) | db | title+0x4a8d110 |
 | BCFFB9AACDAD9EAE |  | slots `i` -> `-` |  | title+0x4a8d160 |
 | 4AF6ED37F0E84EF1 |  | slots `i` -> `q` |  | title+0x4a8d1b0 |
@@ -367,7 +371,7 @@
 | 545A532061BB3115 |  | slots `v f` -> `-` |  | title+0x4a8f240 |
 | E692876F0EBD24C2 |  | slots `v f` -> `-` |  | title+0x4a8f2a0 |
 | 2476D3254738006C |  | slots `v x2` -> `-` |  | title+0x4a8f300 |
-| 23E82748BCEE97B8 |  | slots `v i i i` -> `-` |  | title+0x4a8f360 |
+| 23E82748BCEE97B8 | _SET_EMERGENCY_VEHICLE_SIREN_STATE | void _SET_EMERGENCY_VEHICLE_SIREN_STATE(Vehicle vehicle, int state, int p2, int p3) | untested | title+0x4A8F360 -> worker +0x4AA26A0 (IDA on 1.0.2.1). Sets the emergency light and siren pattern, state 0 (off) to 5. GotTwoApples calls the worker with (state, 0, 0); a lightbar fitted after the state was set can reset it. |
 | FA465116B7A4FA10 |  | slots `v i` -> `-` |  | title+0x4a8f3c0 |
 | 20D901CF8C0E1B09 | SET_ENABLE_VEHICLE_SLIPSTREAMING | void SET_ENABLE_VEHICLE_SLIPSTREAMING(bool p0) | db | title+0x4a8f420 |
 | E1E235938071D4EC | SET_FORCE_VEHICLE_ENGINE_DAMAGE_BY_BULLET | void SET_FORCE_VEHICLE_ENGINE_DAMAGE_BY_BULLET(Vehicle p0, bool p1) | db | title+0x4a8f7f0 |
@@ -562,7 +566,7 @@
 | 656F4E4D7BF52DB0 |  | slots `v i i i` -> `-` |  | title+0x4a944e0 |
 | FA91C563F03ADBB8 |  | slots `v i` -> `-` |  | title+0x4a94550 |
 | 99A4C19248641873 | SET_VEHICLE_SHOOT_AT_TARGET | void SET_VEHICLE_SHOOT_AT_TARGET(Vehicle p0, Entity p1, Entity p2, int p3, int p4) | db | title+0x4a945b0 |
-| BF8DB1700AE93DC1 |  | slots `v i` -> `-` |  | title+0x4a94660 |
+| BF8DB1700AE93DC1 | SET_VEHICLE_SIREN | void SET_VEHICLE_SIREN(Vehicle vehicle, bool toggle) | untested | title+0x4A94660 -> worker +0x4A9C510 (IDA on 1.0.2.1). Turns the vehicle's siren on or off. |
 | 93B1AD06A957D264 |  | slots `v i` -> `-` |  | title+0x4a946c0 |
 | 8604DA1A956F997C |  | slots `v i` -> `-` |  | title+0x4a94720 |
 | 1B9107B9A2DDFF65 |  | slots `v i` -> `-` |  | title+0x4a94780 |

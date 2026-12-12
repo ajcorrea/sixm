@@ -29,7 +29,7 @@ use crate::{combat, console, npcs, objects, puppets, resources, world};
 
 struct Net {
     client: Option<Client>,
-    last_state: Option<Instant>,
+    send_gate: crate::takeoff::SenderThrottle,
     seq: u32,
     /// Our clock for [`PlayerState::time`].
     start: Option<Instant>,
@@ -44,7 +44,16 @@ struct Net {
     pin: Option<String>,
 }
 
-static NET: Mutex<Net> = Mutex::new(Net { client: None, last_state: None, seq: 0, start: None, record: None, server: None, retry: None, pin: None });
+static NET: Mutex<Net> = Mutex::new(Net {
+    client: None,
+    send_gate: crate::takeoff::SenderThrottle::new(SEND_EVERY),
+    seq: 0,
+    start: None,
+    record: None,
+    server: None,
+    retry: None,
+    pin: None,
+});
 
 fn net() -> std::sync::MutexGuard<'static, Net> {
     NET.lock().unwrap_or_else(|e| e.into_inner())
@@ -74,7 +83,13 @@ pub(crate) fn rising_seq(prev: u32) -> u32 {
 }
 
 pub fn name(m: &Mod) -> String {
-    std::fs::read_to_string(m.data_dir().join("name.txt")).ok().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "player".into())
+    std::fs::read_to_string(m.data_dir().join("name.txt")).ok()
+        // No more of it than a server reads.
+        .map(|n| n.trim().chars().filter(|c| !c.is_control()).take(32).collect::<String>())
+        .filter(|n| !n.is_empty())
+        // One saved before swearing was blanked out, or written by hand.
+        .map(|n| larp_net::names::softened(&n).unwrap_or(n))
+        .unwrap_or_else(|| "player".into())
 }
 
 pub fn set_name(m: &Mod, name: &str) -> Result<String, String> {
@@ -82,6 +97,7 @@ pub fn set_name(m: &Mod, name: &str) -> Result<String, String> {
     if name.is_empty() {
         return Err("give a name".into());
     }
+    let name = larp_net::names::softened(&name).ok_or("that name is not allowed; choose another")?;
     std::fs::create_dir_all(m.data_dir()).map_err(|e| e.to_string())?;
     std::fs::write(m.data_dir().join("name.txt"), &name).map_err(|e| e.to_string())?;
     Ok(format!("name set to {name} (takes effect at the next connect)"))
@@ -123,7 +139,11 @@ fn open(m: &Mod, addr: &str) -> Result<String, String> {
     // Mutes use this server's session numbers, not global player identities.
     #[cfg(windows)]
     crate::voice::new_session();
-    net().client = Some(client);
+    {
+        let mut n = net();
+        n.send_gate.reset();
+        n.client = Some(client);
+    }
     let checked = if pin.is_some() { ", checking its certificate" } else { "" };
     Ok(format!("connecting to {addr} as {name} ({}){checked}", &key[..8]))
 }
@@ -243,11 +263,14 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 fn clear_replicas(m: &Mod) {
     puppets::purge_streamed(m);
     objects::clear(m);
+    crate::vehicle_looks::reset_session();
     crate::damage::clear();
     npcs::release_population(m);
     npcs::clear();
     combat::reset();
     combat::disconnected(m);
+    crate::ride::reset(m);
+    crate::radio::reset();
 }
 
 /// `f` with the client, if there is one.
@@ -268,11 +291,14 @@ pub fn fatal_scope() -> Option<String> {
 
 pub fn disconnect() -> bool {
     *PASSENGER_SEAT.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    crate::ride::clear_pending();
+    crate::vehicle_lights::reset_local();
     let c = {
         let mut n = net();
         n.server = None;
         n.retry = None;
         n.pin = None;
+        n.send_gate.reset();
         n.client.take()
     };
     crate::ending::left();
@@ -308,21 +334,30 @@ fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Option<PlayerS
             s.flags = flags::IN_VEHICLE;
             // A transient seat lookup miss during boarding is not proof of driver authority.
             let seat = world::seat_of(m, player, v);
-            s.seat = PASSENGER_SEAT.lock().unwrap_or_else(|e| e.into_inner()).sample(player, v, seat, Instant::now())?;
+            let sampled = PASSENGER_SEAT.lock().unwrap_or_else(|e| e.into_inner()).sample(player, v, seat, Instant::now())?;
+            let view = enrolling.map(|c| c.view());
+            let (effective_seat, effective_parent, remote_protected) =
+                crate::ride::protect_local_seat(m, view.as_ref(), player, v, s.vehicle, at, sampled, s.seat_parent);
+            s.seat = effective_seat;
+            s.seat_parent = effective_parent;
             if s.seat == -1 {
                 s.flags |= flags::DRIVER;
                 s.doors = world::open_doors(m, v);
                 s.aim = crate::damage::of(m, v);
                 s.aim[1] = crate::drive::read(m);
+                s.driver_inputs = crate::drive::read_inputs(m, v, s.vehicle);
                 if world::engine_running(m, v) {
                     s.flags |= flags::ENGINE;
                 }
+                s.lights = crate::vehicle_lights::sample_local(m, v, Some(player), Instant::now());
             }
-            if let Some(c)=enrolling {
-                if s.seat==-1 && s.seat_parent==0 && objects::enroll_driver(m,c,player,v,&s) {
+            if let Some(c) = enrolling {
+                if !remote_protected && s.seat == -1 && s.seat_parent == 0 && objects::enroll_driver(m, c, player, v, &s) {
                     // Old clients ignore the extension; capable peers must not start a private request.
-                    s.seat_parent=u32::MAX;
-                } else if s.seat!=-1 || s.seat_parent!=0 { objects::left_street_driver(); }
+                    s.seat_parent = u32::MAX;
+                } else if s.seat != -1 || s.seat_parent != 0 {
+                    objects::left_street_driver();
+                }
             }
             if let Some(r) = world::rotation(m, v) {
                 (s.pitch, s.roll) = (r.x, r.y);
@@ -336,14 +371,30 @@ fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Option<PlayerS
         None => {
             if game::in_any_vehicle(m, player) != Some(false) { return None; }
             if enrolling.is_some(){objects::left_street_driver();}
+            crate::ride::left_local_vehicle();
             *PASSENGER_SEAT.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
             let at = game::coords(m, player)?;
             s.pos = [at.x, at.y, at.z];
             s.heading = world::heading(m, player)?;
             s.speed = world::speed(m, player);
+            let vel = world::velocity(m, player);
+            s.velocity = [vel.x, vel.y, vel.z];
             s.flags = world::move_flags(m, player);
-            if world::is_jumping(m, player) {
+            let jumping = world::is_jumping(m, player);
+            let climbing = world::is_climbing(m, player);
+            let vaulting = world::is_vaulting(m, player);
+            let in_air = world::is_in_air(m, player) || world::is_falling(m, player);
+            if jumping {
                 s.flags |= flags::JUMPING;
+            }
+            if climbing {
+                s.flags |= flags::CLIMBING;
+            }
+            if vaulting {
+                s.flags |= flags::VAULTING;
+            }
+            if in_air || jumping {
+                s.flags |= flags::IN_AIR;
             }
             let (weapon_bits, aim) = world::aim_state(m, player, SHOT.swap(false, Ordering::Relaxed));
             s.flags |= weapon_bits;
@@ -354,8 +405,10 @@ fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Option<PlayerS
             if world::is_ragdoll(m, player) {
                 s.flags |= flags::RAGDOLL;
             }
-            let vel = world::velocity(m, player);
-            s.velocity = [vel.x, vel.y, vel.z];
+            if !dead && (s.flags & flags::JUMPING == 0) && (s.flags & flags::IN_AIR != 0) {
+                let swimming = world::is_swimming(m, player);
+                crate::takeoff::apply_standing_jump_fallback(&mut s, swimming);
+            }
         }
     }
     if dead {
@@ -373,6 +426,7 @@ struct Loop {
     rtt: Duration,
     aside: f32,
     last: Option<Instant>,
+    last_sent: Option<PlayerState>,
     start: Instant,
     held: std::collections::VecDeque<(PlayerState, Instant)>,
     seen: std::collections::VecDeque<(PlayerState, Instant)>,
@@ -394,7 +448,7 @@ pub fn set_fake_look(items: Option<Vec<u32>>) {
 
 pub fn set_loopback(on: Option<(Duration, f32)>, auto: bool) {
     *LOOP.lock().unwrap() = on.map(|(rtt, aside)| Loop {
-        on: true, rtt, aside, last: None, start: Instant::now(),
+        on: true, rtt, aside, last: None, last_sent: None, start: Instant::now(),
         held: Default::default(), seen: Default::default(), seq: 0, auto, src: None,
     });
 }
@@ -410,6 +464,9 @@ fn vehicle_sample(m: &Mod, v: larp_mod_api::Guid, time: u32) -> Option<PlayerSta
     s.vehicle = world::model_of(m, v).unwrap_or(0);
     s.flags = flags::IN_VEHICLE | flags::DRIVER | flags::ENGINE;
     s.seat = -1;
+    s.driver_inputs = crate::drive::read_inputs(m, v, s.vehicle);
+    s.doors = world::open_doors(m, v);
+    s.lights = crate::vehicle_lights::sample_local(m, v, None, Instant::now());
     if let Some(r) = world::rotation(m, v) {
         (s.pitch, s.roll) = (r.x, r.y);
         if crate::flight::flies(m, s.vehicle) {
@@ -423,7 +480,9 @@ fn loopback(m: &Mod, mut view: larp_net::View) -> larp_net::View {
     let mut guard = LOOP.lock().unwrap();
     let Some(l) = guard.as_mut().filter(|l| l.on) else { return view };
     let now = Instant::now();
-    if l.last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50)) {
+    let due = l.last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50));
+    let bypass = !due && !l.auto && crate::takeoff::probe_local_takeoff_bypass(m, l.last_sent.as_ref(), combat::dead());
+    if due || bypass {
         l.last = Some(now);
         let time = l.start.elapsed().as_millis() as u32;
         let sample = if l.auto {
@@ -457,6 +516,7 @@ fn loopback(m: &Mod, mut view: larp_net::View) -> larp_net::View {
             player_state(m, time,None)
         };
         if let Some(mut s) = sample {
+            l.last_sent = Some(s);
             l.seq += 1;
             s.seq = l.seq;
             s.pos[0] += l.aside;
@@ -518,12 +578,17 @@ pub fn tick(m: &Mod) {
                 puppets::ped_admission::reset();
                 combat::reset();
                 crate::outfit::reset();
+                crate::vehicle_looks::reset_session();
                 crate::scene::reset();
+                crate::radio::reset();
                 crate::npcs::set_traffic(true);
                 // The server may keep story players and free roam apart.
                 client.emit("sixm:mode", vec![crate::story::active(m).into()]);
                 crate::stats::event(format!("ev=join build={}", crate::update::BUILD));
                 for line in crate::ending::joined(client.farewell()) {
+                    crate::stats::event(line);
+                }
+                if let Some(line) = crate::crash_place::joined() {
                     crate::stats::event(line);
                 }
                 crate::titlecrash::watch_native_faults();
@@ -557,8 +622,10 @@ pub fn tick(m: &Mod) {
             }
             if let Event::Script { name, args } = &e
                 && name == "sixm:flightreq"
+                && crate::crash::enabled()
             {
-                // The server asks for a report (a player's /bug): theirs to send, so always.
+                // The server asks for a report (a player's /bug): theirs to send,
+                // but not with the player's reports off.
                 let id = args.first().and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string()))).unwrap_or_default();
                 send_flight(m, client, &format!("bug{id}"), crate::recorder::current(), "bug");
             }
@@ -571,17 +638,22 @@ pub fn tick(m: &Mod) {
             match &e {
                 Event::Refused(reason) => {
                     crate::menu::refused(reason);
-                    m.notify(&format!("sixm: {e}"), 5000);
-                    console::line(m, &format!("{e}"), larp_mod_api::Tone::Warn);
+                    crate::ui::notify(&m, &format!("sixm: {e}"), 5000);
+                    console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Warn);
                 }
                 Event::Connected { .. } => {
-                    m.notify(&format!("sixm: {e}"), 3000);
-                    console::line(m, &format!("{e}"), larp_mod_api::Tone::Good);
+                    crate::ui::notify(&m, &format!("sixm: {e}"), 3000);
+                    console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Good);
                 }
-                Event::Joined(_) | Event::Left(_) => console::line(m, &format!("{e}"), larp_mod_api::Tone::Dim),
+                Event::Joined(p) => {
+                    puppets::peer_rejoined(p.id);
+                    crate::vehicle_looks::note_newcomer_joined();
+                    console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Dim);
+                }
+                Event::Left(_) => console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Dim),
                 Event::Disconnected(why) => {
                     crate::menu::join_dropped(why);
-                    console::line(m, &format!("{e}"), larp_mod_api::Tone::Warn);
+                    console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Warn);
                     dropped = Some(why.clone());
                     crate::ending::link_lost();
                 }
@@ -608,19 +680,19 @@ pub fn tick(m: &Mod) {
         }
     }
     if let Some(why) = dropped {
-        // Refused, or the same player came in from elsewhere: no use
-        // trying again. Anything else (the server went, the network did):
-        // try again, waiting longer each time.
-        let hopeless = why.contains("refused") || why.contains("connected again") || why.contains("not the listed");
+        // Refused or kicked, or the same player came in from elsewhere: no
+        // use trying again. Anything else (the server went, the network
+        // did): try again, waiting longer each time.
+        let hopeless = why.contains("refused") || why.contains("kicked") || why.contains("connected again") || why.contains("not the listed");
         let wait = match n.retry {
             Some((_, w)) => (w * 2).min(RETRY_MOST),
             None => RETRY_FIRST,
         };
         if hopeless || n.server.is_none() {
             n.server = None;
-            m.notify(&format!("sixm: disconnected: {why}"), 5000);
+            crate::ui::notify(&m, &format!("sixm: disconnected: {why}"), 5000);
         } else {
-            m.notify(&format!("sixm: disconnected ({why}); trying again in {} s", wait.as_secs()), 5000);
+            crate::ui::notify(&m, &format!("sixm: disconnected ({why}); trying again in {} s", wait.as_secs()), 5000);
             n.retry = Some((Instant::now() + wait, wait));
         }
         drop(n);
@@ -668,13 +740,18 @@ pub fn tick(m: &Mod) {
         m.log(&format!("net: sending our clothes: {} items", items.len()));
         c.look_with_variants(items, variants);
     }
-    let due = n.last_state.is_none_or(|at| at.elapsed() >= SEND_EVERY);
+    let now = Instant::now();
+    let due = n.send_gate.interval_due(now);
+    let takeoff_bypass = !due
+        && (connected || n.record.is_some())
+        && crate::takeoff::probe_local_takeoff_bypass(m, n.send_gate.last_state(), combat::dead());
+    let send_now = due || takeoff_bypass;
     // Said every few seconds while we have nothing to send: the others see
     // "no state yet", and only this log can say why.
     static UNREAD: Mutex<Option<Instant>> = Mutex::new(None);
     // The sampler consumes edge-triggered events (e.g. a single shot). The
     // unreadable-state diagnostic must inspect this sample, not take another.
-    let snapshot = if due && (connected || n.record.is_some()) {
+    let snapshot = if send_now && (connected || n.record.is_some()) {
         let start = *n.start.get_or_insert_with(Instant::now);
         player_state(m, start.elapsed().as_millis() as u32, n.client.as_ref())
     } else { None };
@@ -724,13 +801,9 @@ pub fn tick(m: &Mod) {
             );
             *points += 1;
         }
-        // Due every SEND_EVERY on average: frames longer than half of
-        // it would otherwise round each send up to two frames.
-        let now = Instant::now();
-        n.last_state = Some(match n.last_state {
-            Some(last) if now.duration_since(last) < SEND_EVERY * 2 => last + SEND_EVERY,
-            _ => now,
-        });
+        // Due every SEND_EVERY on average; rising-edge take-offs bypass the
+        // throttle and re-anchor the cadence from now.
+        n.send_gate.mark_sent(Instant::now(), state, takeoff_bypass && !due);
     }
     let Some(client) = n.client.as_ref() else { return };
     // Mid-teleport the game has enough to load: nothing of others' is made.
@@ -752,6 +825,7 @@ pub fn tick(m: &Mod) {
         combat::hits_given(client, &hits);
         crate::timed(m, "net/combat", || combat::tick(m, client, &view));
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
+        crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
         // Bodies: each pose names its rig and goes only on a puppet of the
@@ -807,7 +881,7 @@ pub fn players() -> String {
         let more = v.states.get(&p.id).map_or(String::new(), |(s, _)| {
             format!(" speed {:.1} flags {:#x} weapon {:x} vehicle {:x}", s.speed, s.flags, s.weapon, s.vehicle)
         });
-        lines.push(format!("#{} {} ({}) ping {} {state}{more}", p.id, p.name, p.short_key(), ms(v.player_rtt.get(&p.id))));
+        lines.push(format!("#{} {} ({}) ping {} {state}{more}", p.id, p.name, p.short_key(), ms(v.ping_of(p.id).as_ref())));
     }
     lines.push(format!("{} players", v.players.len() + usize::from(v.id.is_some())));
     lines.join("\n")
