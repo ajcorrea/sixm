@@ -50,9 +50,11 @@ fn says_back_what_it_hears() {
     let mut seq = 1;
     let spot = eventually("the bot's place", || {
         seq += 1;
-        me.send_state(PlayerState { seq, pos: [0.0; 3], health: 200, ..PlayerState::default() });
-        me.view().states.get(&bot_id).map(|s| s.0.pos)
+        me.send_state(PlayerState { seq, pos: [0.0; 3], health: 200, model: 0x1234, ..PlayerState::default() });
+        me.view().states.get(&bot_id).map(|s| s.0).filter(|s| s.model != 0)
     });
+    assert_eq!(spot.model, 0x1234, "it wears my model: a game makes no ped of model 0");
+    let spot = spot.pos;
     assert!((spot[0] - 2.0).abs() < 0.01 && spot[1] == 0.0, "2 m from me: {spot:?}");
     std::thread::sleep(Duration::from_millis(300));
 

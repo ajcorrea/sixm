@@ -12,6 +12,8 @@ pub fn serve(client: &Client, mut at: Option<[f32; 3]>, quiet: Duration, stop: i
     let mut ear = crate::echo::Echo::default();
     let (mut joined, mut state_seq, mut voice_seq) = (false, 0u32, 0u32);
     let (mut heading, mut last_state, mut talking) = (0.0f32, None::<Instant>, false);
+    // A game makes no one of a model 0: it wears the first player's model.
+    let mut model = 0u64;
     let mut next = Instant::now();
     while !stop() {
         for e in client.events() {
@@ -33,6 +35,12 @@ pub fn serve(client: &Client, mut at: Option<[f32; 3]>, quiet: Duration, stop: i
             // The full (Opus) frames, not only their older prefix.
             client.emit("sixm:voice:wideband", Vec::new());
         }
+        if model == 0
+            && let Some((s, _)) = view.states.iter().filter(|(id, _)| **id != me).map(|(_, s)| s).find(|(s, _)| s.model != 0)
+        {
+            model = s.model;
+            println!("echo-bot: wearing model {model:016x}");
+        }
         if at.is_none()
             && let Some((&who, (s, _))) = view.states.iter().find(|(id, _)| **id != me)
         {
@@ -48,7 +56,7 @@ pub fn serve(client: &Client, mut at: Option<[f32; 3]>, quiet: Duration, stop: i
         {
             state_seq += 1;
             let time = start.elapsed().as_millis() as u32;
-            client.send_state(PlayerState { seq: state_seq, time, pos, heading, health: 200, ..PlayerState::default() });
+            client.send_state(PlayerState { seq: state_seq, time, pos, heading, health: 200, model, ..PlayerState::default() });
             last_state = Some(now);
         }
         for (from, seq, frame, _) in client.take_voice() {

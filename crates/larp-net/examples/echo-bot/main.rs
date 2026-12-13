@@ -4,7 +4,7 @@
 //!     cargo run --release -p larp-net --example echo-bot -- 127.0.0.1:30120
 //!
 //! It joins as "Eco Bot", stands 2 m from the first player it sees, facing
-//! them, and stays there. Speak within your voice range; when you stop, it
+//! them, in that player's ped model, and stays there. Speak within your voice range; when you stop, it
 //! says it back, from where it stands. Options: `--name NAME`, `--quiet MS`
 //! (silence before it answers, default 500), `--at X,Y,Z` (where to stand).
 
