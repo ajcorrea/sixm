@@ -1,7 +1,7 @@
 //! The bots: one for each player who joins, standing by them. It greets its
 //! player out loud, then says back what they say, and leaves with them.
 
-use larp_net::{Client, Event, Identity, PlayerState};
+use larp_net::{Client, Event, Identity, PlayerState, flags};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,19 @@ pub struct Options {
     pub quiet: Duration,
     /// What it says to its player first, as voice frames.
     pub greeting: Vec<Vec<u8>>,
-    /// How long after it stands by its player it greets them.
+    /// How long after its player is first seen in the world (moving, or
+    /// speaking) it greets them. A game sends where it is from the loading
+    /// screen on, so the first state does not mean they can see it yet.
     pub greet_after: Duration,
+    /// It greets a player who never moves nor speaks this long after it
+    /// stands by them.
+    pub greet_anyway: Duration,
+}
+
+/// Moving on their own: their ped is in the world, past the loading screen.
+fn moving(s: &PlayerState) -> bool {
+    let on = flags::WALKING | flags::RUNNING | flags::SPRINTING | flags::JUMPING | flags::IN_VEHICLE;
+    s.flags & on != 0 || s.speed > 0.5
 }
 
 /// Watches server `addr` and keeps a bot by each player, until `stop`.
@@ -115,6 +126,8 @@ struct Bot {
     voice_seq: u32,
     last_state: Option<Instant>,
     placed_at: Option<Instant>,
+    /// When its player was first seen moving or heard.
+    seen_at: Option<Instant>,
     greeted: bool,
     far_since: Option<Instant>,
     start: Instant,
@@ -124,7 +137,7 @@ impl Bot {
     fn new(client: Client, owner: u32, owner_name: String) -> Bot {
         Bot {
             client, id: None, owner, owner_name, at: None, heading: 0.0, model: 0, ear: Default::default(),
-            joined: false, state_seq: 0, voice_seq: 0, last_state: None, placed_at: None, greeted: false,
+            joined: false, state_seq: 0, voice_seq: 0, last_state: None, placed_at: None, seen_at: None, greeted: false,
             far_since: None, start: Instant::now(),
         }
     }
@@ -146,6 +159,9 @@ impl Bot {
         if let Some((s, _)) = view.states.get(&self.owner) {
             if s.model != 0 {
                 self.model = s.model;
+            }
+            if self.seen_at.is_none() && moving(s) {
+                self.seen_at = Some(now);
             }
             let far = self.at.is_some_and(|a| ((a[0] - s.pos[0]).powi(2) + (a[1] - s.pos[1]).powi(2)).sqrt() > FAR);
             self.far_since = if far { Some(self.far_since.unwrap_or(now)) } else { None };
@@ -170,15 +186,18 @@ impl Bot {
             self.client.send_state(state);
             self.last_state = Some(now);
         }
-        if !self.greeted && self.placed_at.is_some_and(|t| now.duration_since(t) >= o.greet_after) {
-            self.greeted = true;
-            println!("echo-bot: greeting {}", self.owner_name);
-            self.ear.say(&o.greeting);
-        }
         for (from, seq, frame, _) in self.client.take_voice() {
             if from == self.owner {
+                self.seen_at.get_or_insert(now);
                 self.ear.hear(seq, &frame, now);
             }
+        }
+        let seen = self.seen_at.is_some_and(|t| now.duration_since(t) >= o.greet_after);
+        let waited = self.placed_at.is_some_and(|t| now.duration_since(t) >= o.greet_anyway);
+        if !self.greeted && self.placed_at.is_some() && (seen || waited) {
+            self.greeted = true;
+            println!("echo-bot: greeting {}{}", self.owner_name, if seen { "" } else { " (never saw them move)" });
+            self.ear.say(&o.greeting);
         }
         if let Some(frame) = self.ear.tick(now, o.quiet) {
             self.voice_seq += 1;

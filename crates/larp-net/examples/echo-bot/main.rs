@@ -5,7 +5,8 @@
 //!
 //! "Echo Bot" joins and watches (it has no body). Each player who joins gets
 //! a bot of their own, "Echo for <name>": it stands 2 m from them in their ped
-//! model, greets them out loud (greeting.wav), then says back what they say
+//! model, greets them out loud (greeting.wav) once they first move or speak
+//! (a minute at most), then says back what they say
 //! within their voice range once they stop. It follows them when they go far
 //! and leaves with them. Option: `--quiet MS`, the silence before it answers
 //! (default 500).
@@ -40,6 +41,6 @@ fn run() -> Result<(), String> {
     let addr = addr.ok_or("give the server's address, e.g. 127.0.0.1:30120")?;
     let greeting = voice::frames(voice::GREETING)?;
     println!("echo-bot: connecting to {addr} (build {}); greeting of {:.1} s", larp_net::BUILD, greeting.len() as f32 * 0.02);
-    let options = bot::Options { quiet: Duration::from_millis(quiet), greeting, greet_after: Duration::from_secs(4) };
+    let options = bot::Options { quiet: Duration::from_millis(quiet), greeting, greet_after: Duration::from_millis(1500), greet_anyway: Duration::from_secs(60) };
     bot::serve(&addr, &options, || false)
 }
