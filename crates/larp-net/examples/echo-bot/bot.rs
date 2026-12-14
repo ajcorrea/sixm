@@ -1,81 +1,92 @@
-//! The bot's loop: be there, listen, say it back.
+//! The bots: one for each player who joins, standing by them. It greets its
+//! player out loud, then says back what they say, and leaves with them.
 
-use larp_net::{Client, Event, PlayerState};
+use larp_net::{Client, Event, Identity, PlayerState};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(20);
 const STATE_EVERY: Duration = Duration::from_millis(200);
+/// A player this far from their bot for [`FAR_FOR`] gets it beside them again.
+const FAR: f32 = 60.0;
+const FAR_FOR: Duration = Duration::from_secs(20);
+/// At most this many bots at once.
+const MAX_BOTS: usize = 16;
+/// The name of the one that watches who comes; it has no body.
+pub const HOST: &str = "Echo Bot";
+/// Each player's bot is "Echo for <their name>".
+const FOR: &str = "Echo for ";
 
-/// Runs the bot on `client` until it is let go or `stop` says so.
-pub fn serve(client: &Client, mut at: Option<[f32; 3]>, quiet: Duration, stop: impl Fn() -> bool) -> Result<(), String> {
-    let start = Instant::now();
-    let mut ear = crate::echo::Echo::default();
-    let (mut joined, mut state_seq, mut voice_seq) = (false, 0u32, 0u32);
-    let (mut heading, mut last_state, mut talking) = (0.0f32, None::<Instant>, false);
-    // A game makes no one of a model 0: it wears the first player's model.
-    let mut model = 0u64;
+pub struct Options {
+    /// Silence after which it says back what it heard.
+    pub quiet: Duration,
+    /// What it says to its player first, as voice frames.
+    pub greeting: Vec<Vec<u8>>,
+    /// How long after it stands by its player it greets them.
+    pub greet_after: Duration,
+}
+
+/// Watches server `addr` and keeps a bot by each player, until `stop`.
+pub fn serve(addr: &str, o: &Options, stop: impl Fn() -> bool) -> Result<(), String> {
+    let host = Client::connect_build(addr, HOST, Identity::generate().map_err(|e| e.to_string())?, None, Some(larp_net::BUILD))
+        .map_err(|e| e.to_string())?;
+    let mut bots: BTreeMap<u32, Bot> = BTreeMap::new();
+    let mut retry: BTreeMap<u32, Instant> = BTreeMap::new();
     let mut next = Instant::now();
     while !stop() {
-        for e in client.events() {
+        for e in host.events() {
             match &e {
                 Event::Refused(_) | Event::Disconnected(_) => return Err(e.to_string()),
-                Event::Connected { .. } | Event::Joined(_) | Event::Left(_) | Event::Notice(_) => println!("echo-bot: {e}"),
+                Event::Connected { .. } => println!("echo-bot: {e}"),
                 _ => {}
             }
         }
         let now = Instant::now();
-        let view = client.view();
-        let Some(me) = view.id else {
-            next = now + FRAME;
-            std::thread::sleep(FRAME);
-            continue;
-        };
-        if !joined {
-            joined = true;
-            // The full (Opus) frames, not only their older prefix.
-            client.emit("sixm:voice:wideband", Vec::new());
-        }
-        if model == 0
-            && let Some((s, _)) = view.states.iter().filter(|(id, _)| **id != me).map(|(_, s)| s).find(|(s, _)| s.model != 0)
-        {
-            model = s.model;
-            println!("echo-bot: wearing model {model:016x}");
-        }
-        if at.is_none()
-            && let Some((&who, (s, _))) = view.states.iter().find(|(id, _)| **id != me)
-        {
-            let spot = [s.pos[0] + 2.0, s.pos[1], s.pos[2]];
-            // Facing them: GTA's heading is degrees from north, anticlockwise.
-            heading = (-(s.pos[0] - spot[0])).atan2(s.pos[1] - spot[1]).to_degrees();
-            let whom = view.players.get(&who).map_or("?", |p| p.name.as_str());
-            println!("echo-bot: standing 2 m from {whom} at ({:.1}, {:.1}, {:.1}); talk to me", spot[0], spot[1], spot[2]);
-            at = Some(spot);
-        }
-        if let Some(pos) = at
-            && last_state.is_none_or(|t| now.duration_since(t) >= STATE_EVERY)
-        {
-            state_seq += 1;
-            let time = start.elapsed().as_millis() as u32;
-            client.send_state(PlayerState { seq: state_seq, time, pos, heading, health: 200, model, ..PlayerState::default() });
-            last_state = Some(now);
-        }
-        for (from, seq, frame, _) in client.take_voice() {
-            if ear.listening_to().is_none() {
-                let whom = view.players.get(&from).map_or("?", |p| p.name.as_str());
-                println!("echo-bot: hearing {whom}");
-            }
-            ear.hear(from, seq, &frame, now);
-        }
-        match ear.tick(now, quiet) {
-            Some(frame) => {
-                if !talking {
-                    println!("echo-bot: saying it back");
+        let view = host.view();
+        if let Some(me) = view.id {
+            // Who left: their bot goes too.
+            bots.retain(|owner, bot| {
+                let here = view.players.contains_key(owner);
+                if !here {
+                    println!("echo-bot: {} left; their bot goes", bot.owner_name);
                 }
-                talking = true;
-                voice_seq += 1;
-                client.send_voice(voice_seq, frame);
+                here
+            });
+            let ours: Vec<u32> = bots.values().filter_map(|b| b.id).collect();
+            for (id, p) in &view.players {
+                let bot_like = p.name == HOST || p.name.starts_with(FOR);
+                if *id == me || ours.contains(id) || bot_like || bots.contains_key(id) || bots.len() >= MAX_BOTS {
+                    continue;
+                }
+                if retry.get(id).is_some_and(|at| now < *at) {
+                    continue;
+                }
+                let name: String = format!("{FOR}{}", p.name).chars().take(32).collect();
+                match Identity::generate().map_err(|e| e.to_string()).and_then(|i| {
+                    Client::connect_build(addr, &name, i, None, Some(larp_net::BUILD)).map_err(|e| e.to_string())
+                }) {
+                    Ok(client) => {
+                        println!("echo-bot: {} joined: {name:?} goes to them", p.name);
+                        bots.insert(*id, Bot::new(client, *id, p.name.clone()));
+                    }
+                    Err(e) => {
+                        println!("echo-bot: no bot for {}: {e}", p.name);
+                        retry.insert(*id, now + Duration::from_secs(30));
+                    }
+                }
             }
-            None => talking = false,
+            retry.retain(|id, _| view.players.contains_key(id));
+            let mut gone = Vec::new();
+            for (owner, bot) in bots.iter_mut() {
+                if let Err(e) = bot.step(now, o) {
+                    println!("echo-bot: the bot of {} is out ({e}); another in 30 s", bot.owner_name);
+                    gone.push(*owner);
+                }
+            }
+            for owner in gone {
+                bots.remove(&owner);
+                retry.insert(owner, now + Duration::from_secs(30));
+            }
         }
         next += FRAME;
         let now = Instant::now();
@@ -86,4 +97,93 @@ pub fn serve(client: &Client, mut at: Option<[f32; 3]>, quiet: Duration, stop: i
         }
     }
     Ok(())
+}
+
+struct Bot {
+    client: Client,
+    /// Its own number, once the server gave it one.
+    id: Option<u32>,
+    owner: u32,
+    owner_name: String,
+    at: Option<[f32; 3]>,
+    heading: f32,
+    /// A game makes no one of a model 0: it wears its player's model.
+    model: u64,
+    ear: crate::echo::Echo,
+    joined: bool,
+    state_seq: u32,
+    voice_seq: u32,
+    last_state: Option<Instant>,
+    placed_at: Option<Instant>,
+    greeted: bool,
+    far_since: Option<Instant>,
+    start: Instant,
+}
+
+impl Bot {
+    fn new(client: Client, owner: u32, owner_name: String) -> Bot {
+        Bot {
+            client, id: None, owner, owner_name, at: None, heading: 0.0, model: 0, ear: Default::default(),
+            joined: false, state_seq: 0, voice_seq: 0, last_state: None, placed_at: None, greeted: false,
+            far_since: None, start: Instant::now(),
+        }
+    }
+
+    fn step(&mut self, now: Instant, o: &Options) -> Result<(), String> {
+        for e in self.client.events() {
+            if let Event::Refused(_) | Event::Disconnected(_) = e {
+                return Err(e.to_string());
+            }
+        }
+        let view = self.client.view();
+        let Some(me) = view.id else { return Ok(()) };
+        self.id = Some(me);
+        if !self.joined {
+            self.joined = true;
+            // The full (Opus) frames, not only their older prefix.
+            self.client.emit("sixm:voice:wideband", Vec::new());
+        }
+        if let Some((s, _)) = view.states.get(&self.owner) {
+            if s.model != 0 {
+                self.model = s.model;
+            }
+            let far = self.at.is_some_and(|a| ((a[0] - s.pos[0]).powi(2) + (a[1] - s.pos[1]).powi(2)).sqrt() > FAR);
+            self.far_since = if far { Some(self.far_since.unwrap_or(now)) } else { None };
+            if self.at.is_none() || self.far_since.is_some_and(|t| now.duration_since(t) >= FAR_FOR) {
+                let spot = [s.pos[0] + 2.0, s.pos[1], s.pos[2]];
+                // Facing them: GTA's heading is degrees from north, anticlockwise.
+                self.heading = (-(s.pos[0] - spot[0])).atan2(s.pos[1] - spot[1]).to_degrees();
+                if self.at.is_none() {
+                    self.placed_at = Some(now);
+                }
+                println!("echo-bot: by {} at ({:.1}, {:.1}, {:.1})", self.owner_name, spot[0], spot[1], spot[2]);
+                self.at = Some(spot);
+                self.far_since = None;
+            }
+        }
+        if let Some(pos) = self.at
+            && self.last_state.is_none_or(|t| now.duration_since(t) >= STATE_EVERY)
+        {
+            self.state_seq += 1;
+            let time = self.start.elapsed().as_millis() as u32;
+            let state = PlayerState { seq: self.state_seq, time, pos, heading: self.heading, health: 200, model: self.model, ..PlayerState::default() };
+            self.client.send_state(state);
+            self.last_state = Some(now);
+        }
+        if !self.greeted && self.placed_at.is_some_and(|t| now.duration_since(t) >= o.greet_after) {
+            self.greeted = true;
+            println!("echo-bot: greeting {}", self.owner_name);
+            self.ear.say(&o.greeting);
+        }
+        for (from, seq, frame, _) in self.client.take_voice() {
+            if from == self.owner {
+                self.ear.hear(seq, &frame, now);
+            }
+        }
+        if let Some(frame) = self.ear.tick(now, o.quiet) {
+            self.voice_seq += 1;
+            self.client.send_voice(self.voice_seq, frame);
+        }
+        Ok(())
+    }
 }

@@ -24,5 +24,9 @@ bytes = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 thiserror.workspace = true
 
+[dev-dependencies]
+# The echo bot (examples/echo-bot) speaks its greeting with the codec players use.
+opus-pure = "=0.2.4"
+
 [lints]
 workspace = true

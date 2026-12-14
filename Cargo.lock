@@ -1346,6 +1346,7 @@ name = "larp-net"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "opus-pure",
  "quinn",
  "quinn-proto",
  "rcgen",
